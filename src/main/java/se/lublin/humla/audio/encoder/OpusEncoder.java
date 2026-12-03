@@ -61,11 +61,22 @@ public class OpusEncoder implements IEncoder {
         mTerminated = false;
 
         IntPointer error = new IntPointer(1);
-        error.put(0);
-        mState = Opus.opus_encoder_create(sampleRate, channels, Opus.OPUS_APPLICATION_VOIP, error);
-        if(error.get() < 0) throw new NativeAudioException("Opus encoder initialization failed with error: "+error.get());
+        try {
+            error.put(0);
+            mState = Opus.opus_encoder_create(sampleRate, channels, Opus.OPUS_APPLICATION_VOIP, error);
+            if (error.get() < 0) {
+                throw new NativeAudioException("Opus encoder initialization failed with error: " + error.get());
+            }
+        } finally {
+            error.deallocate();
+        }
         Opus.opus_encoder_ctl(mState, Opus.OPUS_SET_VBR_REQUEST, 0);
         Opus.opus_encoder_ctl(mState, Opus.OPUS_SET_BITRATE_REQUEST, bitrate);
+        // Tuned for low-end ARM (msm8909go) PoC voice transmission: lower CPU load + packet-loss resilience
+        Opus.opus_encoder_ctl(mState, Opus.OPUS_SET_COMPLEXITY_REQUEST, 4);
+        Opus.opus_encoder_ctl(mState, Opus.OPUS_SET_SIGNAL_REQUEST, Opus.OPUS_SIGNAL_VOICE);
+        Opus.opus_encoder_ctl(mState, Opus.OPUS_SET_INBAND_FEC_REQUEST, 1);
+        Opus.opus_encoder_ctl(mState, Opus.OPUS_SET_PACKET_LOSS_PERC_REQUEST, 5);
     }
 
     @Override
@@ -141,12 +152,19 @@ public class OpusEncoder implements IEncoder {
 
     public int getBitrate() {
         IntPointer ptr = new IntPointer(1);
-        Opus.opus_encoder_ctl(mState, Opus.OPUS_GET_BITRATE_REQUEST, ptr);
-        return ptr.get();
+        try {
+            Opus.opus_encoder_ctl(mState, Opus.OPUS_GET_BITRATE_REQUEST, ptr);
+            return ptr.get();
+        } finally {
+            ptr.deallocate();
+        }
     }
 
     @Override
     public void destroy() {
-        Opus.opus_encoder_destroy(mState);
+        if (mState != null) {
+            Opus.opus_encoder_destroy(mState);
+            mState = null;
+        }
     }
 }

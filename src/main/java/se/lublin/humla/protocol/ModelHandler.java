@@ -24,9 +24,9 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import se.lublin.humla.R;
 import se.lublin.humla.model.Channel;
@@ -62,8 +62,8 @@ public class ModelHandler extends HumlaTCPMessageListener.Stub {
                         @Nullable List<Integer> localMuteHistory,
                         @Nullable List<Integer> localIgnoreHistory) {
         mContext = context;
-        mChannels = new HashMap<Integer, Channel>();
-        mUsers = new HashMap<Integer, User>();
+        mChannels = new ConcurrentHashMap<>();
+        mUsers = new ConcurrentHashMap<>();
         mLocalMuteHistory = localMuteHistory;
         mLocalIgnoreHistory = localIgnoreHistory;
         mObserver = observer;
@@ -136,11 +136,11 @@ public class ModelHandler extends HumlaTCPMessageListener.Stub {
         if(msg.hasPosition())
             channel.setPosition(msg.getPosition());
 
-        if(msg.hasParent()) {
+        if (msg.hasParent() && parent != null) {
             Channel oldParent = channel.getParent();
             channel.setParent(parent);
             parent.addSubchannel(channel);
-            if(oldParent != null) {
+            if (oldParent != null) {
                 oldParent.removeSubchannel(channel);
             }
         }
@@ -155,30 +155,33 @@ public class ModelHandler extends HumlaTCPMessageListener.Stub {
             channel.setDescriptionHash(null);
         }
 
-        if(msg.getLinksCount() > 0) {
+        if (msg.getLinksCount() > 0) {
             channel.clearLinks();
-            for(int link : msg.getLinksList()) {
+            for (int link : msg.getLinksList()) {
                 Channel linked = mChannels.get(link);
-                channel.addLink(linked);
-                // Don't add this channel to the other channel's link list- this update occurs on
-                // server synchronization, and we will get a message for the other channels' links
-                // laster.
+                if (linked != null) {
+                    channel.addLink(linked);
+                }
             }
         }
 
-        if(msg.getLinksRemoveCount() > 0) {
-            for(int link : msg.getLinksRemoveList()) {
+        if (msg.getLinksRemoveCount() > 0) {
+            for (int link : msg.getLinksRemoveList()) {
                 Channel linked = mChannels.get(link);
-                channel.removeLink(linked);
-                linked.removeLink(channel);
+                if (linked != null) {
+                    channel.removeLink(linked);
+                    linked.removeLink(channel);
+                }
             }
         }
 
-        if(msg.getLinksAddCount() > 0) {
-            for(int link : msg.getLinksAddList()) {
+        if (msg.getLinksAddCount() > 0) {
+            for (int link : msg.getLinksAddList()) {
                 Channel linked = mChannels.get(link);
-                channel.addLink(linked);
-                linked.addLink(channel);
+                if (linked != null) {
+                    channel.addLink(linked);
+                    linked.addLink(channel);
+                }
             }
         }
 
@@ -305,7 +308,8 @@ public class ModelHandler extends HumlaTCPMessageListener.Stub {
                 } else {
                     Channel selfChannel = self.getChannel();
                     // If in a linked channel OR the same channel as the current user, notify the user about recording
-                    if(selfChannel != null && (selfChannel.getLinks().contains(selfChannel) || selfChannel.equals(user.getChannel()))) {
+                    Channel userChannel = user.getChannel();
+                    if (selfChannel != null && userChannel != null && (selfChannel.getLinks().contains(userChannel) || selfChannel.equals(userChannel))) {
                         if(user.isRecording())
                             mLogger.logInfo(mContext.getString(R.string.chat_notify_user_recording_started, MessageFormatter.highlightString(user.getName())));
                         else
@@ -437,6 +441,7 @@ public class ModelHandler extends HumlaTCPMessageListener.Stub {
         if (user != null) {
             user.setChannel(null);
         }
+        mUsers.remove(msg.getSession());
         mObserver.onUserRemoved(user, reason);
     }
 

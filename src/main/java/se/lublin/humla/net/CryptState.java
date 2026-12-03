@@ -20,6 +20,7 @@ package se.lublin.humla.net;
 import java.security.InvalidKeyException;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.crypto.BadPaddingException;
 import javax.crypto.Cipher;
@@ -31,34 +32,56 @@ import javax.crypto.spec.SecretKeySpec;
 /**
  * Based off of the official Mumble project's 'CryptState.h' and 'CryptState.cpp' files.
  *
- * This code implements the patented OCB-AES128 cipher mode of operation.
- * Until recently, this would've posed a problem- Humla is licensed under Apache v2, and the patent was only licensed for use with GPL software without authorization.
- * As of January 2013, the author has given a free license for any open source software certified by the OSI (Apache v2 included)
- * http://www.cs.ucdavis.edu/~rogaway/ocb/license.htm
- *
- * Created by andrew on 24/06/13.
+ * Implements OCB-AES128 with separated TX/RX locks, dedicated ciphers, and pre-allocated
+ * per-direction scratch buffers for zero-GC hot-path packet encryption/decryption.
  */
 public class CryptState {
     public static final int AES_BLOCK_SIZE = 16;
     private static final String AES_TRANSFORMATION = "AES/ECB/NoPadding";
 
+    private final Object mEncryptLock = new Object();
+    private final Object mDecryptLock = new Object();
+
     byte[] mRawKey = new byte[AES_BLOCK_SIZE];
     byte[] mEncryptIV = new byte[AES_BLOCK_SIZE];
     byte[] mDecryptIV = new byte[AES_BLOCK_SIZE];
     byte[] mDecryptHistory = new byte[0x100];
-    int mUiGood = 0;
-    int mUiLate = 0;
-    int mUiLost = 0;
-    int mUiResync = 0;
-    int mUiRemoteGood = 0;
-    int mUiRemoteLate = 0;
-    int mUiRemoteLost = 0;
-    int mUiRemoteResync = 0;
+
+    volatile int mUiGood = 0;
+    volatile int mUiLate = 0;
+    volatile int mUiLost = 0;
+    volatile int mUiResync = 0;
+    volatile int mUiRemoteGood = 0;
+    volatile int mUiRemoteLate = 0;
+    volatile int mUiRemoteLost = 0;
+    volatile int mUiRemoteResync = 0;
+    private final AtomicLong mRxDecryptErrors = new AtomicLong(0);
+
+    // Separate cipher instances per direction so TX and RX never contend on the same lock or Cipher
     Cipher mEncryptCipher;
     Cipher mDecryptCipher;
-    long mLastGoodStart;
-    long mLastRequestStart;
-    boolean mInit = false;
+    private Cipher mDecryptEncCipher;
+
+    // Pre-allocated TX scratch buffers (guarded by mEncryptLock)
+    private final byte[] mEncTag = new byte[AES_BLOCK_SIZE];
+    private final byte[] mEncChecksum = new byte[AES_BLOCK_SIZE];
+    private final byte[] mEncTmp = new byte[AES_BLOCK_SIZE];
+    private final byte[] mEncDelta = new byte[AES_BLOCK_SIZE];
+    private final byte[] mEncBuffer = new byte[AES_BLOCK_SIZE];
+    private final byte[] mEncPad = new byte[AES_BLOCK_SIZE];
+
+    // Pre-allocated RX scratch buffers (guarded by mDecryptLock)
+    private final byte[] mDecSaveIV = new byte[AES_BLOCK_SIZE];
+    private final byte[] mDecTag = new byte[AES_BLOCK_SIZE];
+    private final byte[] mDecChecksum = new byte[AES_BLOCK_SIZE];
+    private final byte[] mDecTmp = new byte[AES_BLOCK_SIZE];
+    private final byte[] mDecDelta = new byte[AES_BLOCK_SIZE];
+    private final byte[] mDecBuffer = new byte[AES_BLOCK_SIZE];
+    private final byte[] mDecPad = new byte[AES_BLOCK_SIZE];
+
+    volatile long mLastGoodStart;
+    volatile long mLastRequestStart;
+    volatile boolean mInit = false;
 
     public boolean isValid() {
         return mInit;
@@ -68,14 +91,14 @@ public class CryptState {
      * @return The time since the last good decrypt in microseconds.
      */
     public long getLastGoodElapsed() {
-        return (System.nanoTime() - mLastGoodStart) / 1000;
+        return (System.nanoTime() - mLastGoodStart) / 1000L;
     }
 
     /**
      * @return The time since the last request in microseconds.
      */
     public long getLastRequestElapsed() {
-        return (System.nanoTime() - mLastRequestStart) / 1000;
+        return (System.nanoTime() - mLastRequestStart) / 1000L;
     }
 
     /**
@@ -86,37 +109,110 @@ public class CryptState {
     }
 
     public byte[] getEncryptIV() {
-        return mEncryptIV;
+        synchronized (mEncryptLock) {
+            return Arrays.copyOf(mEncryptIV, AES_BLOCK_SIZE);
+        }
     }
 
     public byte[] getDecryptIV() {
-        return mDecryptIV;
+        synchronized (mDecryptLock) {
+            return Arrays.copyOf(mDecryptIV, AES_BLOCK_SIZE);
+        }
     }
 
-    public synchronized void setKeys(final byte[] rkey, final byte[] eiv, final byte[] div) throws InvalidKeyException {
-        try {
-            mEncryptCipher = Cipher.getInstance(AES_TRANSFORMATION);
-            mDecryptCipher = Cipher.getInstance(AES_TRANSFORMATION);
-        } catch (final NoSuchAlgorithmException e) {
-            e.printStackTrace();
-            return;
-        } catch (final NoSuchPaddingException e) {
-            e.printStackTrace();
+    /**
+     * Thread-safely updates the server/decrypt IV during CryptSetup resync.
+     */
+    public void setDecryptIV(final byte[] div) {
+        if (div == null || div.length < AES_BLOCK_SIZE) {
             return;
         }
+        synchronized (mDecryptLock) {
+            System.arraycopy(div, 0, mDecryptIV, 0, AES_BLOCK_SIZE);
+            Arrays.fill(mDecryptHistory, (byte) (mDecryptIV[1] - 1));
+            mUiResync++;
+        }
+    }
 
-        final SecretKeySpec cryptKey = new SecretKeySpec(rkey, "AES");
-        mRawKey = new byte[rkey.length];
-        System.arraycopy(rkey, 0, mRawKey, 0, AES_BLOCK_SIZE);
-        mEncryptIV = new byte[eiv.length];
-        System.arraycopy(eiv, 0, mEncryptIV, 0, AES_BLOCK_SIZE);
-        mDecryptIV = new byte[div.length];
-        System.arraycopy(div, 0, mDecryptIV, 0, AES_BLOCK_SIZE);
+    public long getGood() {
+        return mUiGood & 0xFFFFFFFFL;
+    }
 
-        mEncryptCipher.init(Cipher.ENCRYPT_MODE, cryptKey);
-        mDecryptCipher.init(Cipher.DECRYPT_MODE, cryptKey);
+    public long getLate() {
+        return mUiLate & 0xFFFFFFFFL;
+    }
 
-        mInit = true;
+    public long getLost() {
+        return mUiLost & 0xFFFFFFFFL;
+    }
+
+    public long getResync() {
+        return mUiResync & 0xFFFFFFFFL;
+    }
+
+    public long getRxDecryptErrors() {
+        return mRxDecryptErrors.get();
+    }
+
+    public void recordDecryptError() {
+        mRxDecryptErrors.incrementAndGet();
+    }
+
+    public long getRemoteGood() {
+        return mUiRemoteGood & 0xFFFFFFFFL;
+    }
+
+    public long getRemoteLate() {
+        return mUiRemoteLate & 0xFFFFFFFFL;
+    }
+
+    public long getRemoteLost() {
+        return mUiRemoteLost & 0xFFFFFFFFL;
+    }
+
+    public long getRemoteResync() {
+        return mUiRemoteResync & 0xFFFFFFFFL;
+    }
+
+    public void setRemoteStats(int good, int late, int lost, int resync) {
+        mUiRemoteGood = good;
+        mUiRemoteLate = late;
+        mUiRemoteLost = lost;
+        mUiRemoteResync = resync;
+    }
+
+    public void setKeys(final byte[] rkey, final byte[] eiv, final byte[] div) throws InvalidKeyException {
+        if (rkey == null || rkey.length < AES_BLOCK_SIZE
+                || eiv == null || eiv.length < AES_BLOCK_SIZE
+                || div == null || div.length < AES_BLOCK_SIZE) {
+            throw new InvalidKeyException("Key and IVs must be at least " + AES_BLOCK_SIZE + " bytes");
+        }
+
+        synchronized (mEncryptLock) {
+            synchronized (mDecryptLock) {
+                try {
+                    mEncryptCipher = Cipher.getInstance(AES_TRANSFORMATION);
+                    mDecryptCipher = Cipher.getInstance(AES_TRANSFORMATION);
+                    mDecryptEncCipher = Cipher.getInstance(AES_TRANSFORMATION);
+                } catch (final NoSuchAlgorithmException | NoSuchPaddingException e) {
+                    throw new InvalidKeyException("AES/ECB/NoPadding cipher unavailable", e);
+                }
+
+                final SecretKeySpec cryptKey = new SecretKeySpec(rkey, 0, AES_BLOCK_SIZE, "AES");
+                System.arraycopy(rkey, 0, mRawKey, 0, AES_BLOCK_SIZE);
+                System.arraycopy(eiv, 0, mEncryptIV, 0, AES_BLOCK_SIZE);
+                System.arraycopy(div, 0, mDecryptIV, 0, AES_BLOCK_SIZE);
+                // Seed history with previous epoch so initial forward jumps never false-positive when div[1] == 0
+                Arrays.fill(mDecryptHistory, (byte) (mDecryptIV[1] - 1));
+
+                mEncryptCipher.init(Cipher.ENCRYPT_MODE, cryptKey);
+                mDecryptCipher.init(Cipher.DECRYPT_MODE, cryptKey);
+                mDecryptEncCipher.init(Cipher.ENCRYPT_MODE, cryptKey);
+
+                mLastGoodStart = System.nanoTime();
+                mInit = true;
+            }
+        }
     }
 
     /**
@@ -124,125 +220,148 @@ public class CryptState {
      * @param source The encoded audio data.
      * @param length The length of the source array.
      */
-    public synchronized byte[] decrypt(final byte[] source, final int length) throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
-        if (length < 4) return null;
-
-        final int plainLength = length - 4;
-        byte[] dst = new byte[plainLength];
-
-        final byte[] saveiv = new byte[AES_BLOCK_SIZE];
-        final short ivbyte = (short) (source[0] & 0xFF);
-        boolean restore = false;
-        final byte[] tag = new byte[AES_BLOCK_SIZE];
-
-        int lost = 0;
-        int late = 0;
-
-        System.arraycopy(mDecryptIV, 0, saveiv, 0, AES_BLOCK_SIZE);
-
-        if (((mDecryptIV[0] + 1) & 0xFF) == ivbyte) {
-            // In order as expected.
-            if (ivbyte > (mDecryptIV[0] & 0xFF)) {
-                mDecryptIV[0] = (byte) ivbyte;
-            } else if (ivbyte < (mDecryptIV[0] & 0xFF)) {
-                mDecryptIV[0] = (byte) ivbyte;
-                for (int i = 1; i < AES_BLOCK_SIZE; i++) {
-                    if ((++mDecryptIV[i]) != 0) {
-                        break;
-                    }
-                }
-            } else {
-                return null;
-            }
-        } else {
-            // This is either out of order or a repeat.
-            int diff = ivbyte - (mDecryptIV[0] & 0xFF);
-            if (diff > 128) {
-                diff = diff - 256;
-            } else if (diff < -128) {
-                diff = diff + 256;
-            }
-
-            if ((ivbyte < (mDecryptIV[0] & 0xFF)) && (diff > -30) && (diff < 0)) {
-                // Late packet, but no wraparound.
-                late = 1;
-                lost = -1;
-                mDecryptIV[0] = (byte) ivbyte;
-                restore = true;
-            } else if ((ivbyte > (mDecryptIV[0] & 0xFF)) && (diff > -30) &&
-                    (diff < 0)) {
-                // Last was 0x02, here comes 0xff from last round
-                late = 1;
-                lost = -1;
-                mDecryptIV[0] = (byte) ivbyte;
-                for (int i = 1; i < AES_BLOCK_SIZE; i++) {
-                    if ((mDecryptIV[i]--) != 0) {
-                        break;
-                    }
-                }
-                restore = true;
-            } else if ((ivbyte > (mDecryptIV[0] & 0xFF)) && (diff > 0)) {
-                // Lost a few packets, but beyond that we're good.
-                lost = ivbyte - mDecryptIV[0] - 1;
-                mDecryptIV[0] = (byte) ivbyte;
-            } else if ((ivbyte < (mDecryptIV[0] & 0xFF)) && (diff > 0)) {
-                // Lost a few packets, and wrapped around
-                lost = 256 - (mDecryptIV[0] & 0xFF) + ivbyte - 1;
-                mDecryptIV[0] = (byte) ivbyte;
-                for (int i = 1; i < AES_BLOCK_SIZE; i++) {
-                    if ((++mDecryptIV[i]) != 0) {
-                        break;
-                    }
-                }
-            } else {
-                return null;
-            }
-
-            if (mDecryptHistory[mDecryptIV[0] & 0xFF] == mEncryptIV[0]) {
-                System.arraycopy(saveiv, 0, mDecryptIV, 0, AES_BLOCK_SIZE);
-                return null;
-            }
-        }
-
-        final byte[] tagShiftedDst = new byte[plainLength];
-        System.arraycopy(source, 4, tagShiftedDst, 0, plainLength);
-
-        ocbDecrypt(tagShiftedDst, dst, mDecryptIV, tag);
-
-        if (tag[0] != source[1] || tag[1] != source[2] || tag[2] != source[3]) {
-            System.arraycopy(saveiv, 0, mDecryptIV, 0, AES_BLOCK_SIZE);
+    public byte[] decrypt(final byte[] source, final int length) throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
+        if (source == null || length < 4 || !mInit) {
+            mRxDecryptErrors.incrementAndGet();
             return null;
         }
-        mDecryptHistory[mDecryptIV[0] & 0xff] = mDecryptIV[1];
 
-        if (restore)
-            System.arraycopy(saveiv, 0, mDecryptIV, 0, AES_BLOCK_SIZE);
+        synchronized (mDecryptLock) {
+            if (!mInit) {
+                mRxDecryptErrors.incrementAndGet();
+                return null;
+            }
 
-        mUiGood++;
-        mUiLate += late;
-        mUiLost += lost;
+            final int plainLength = length - 4;
+            final byte[] dst = new byte[plainLength];
 
-        mLastGoodStart = System.nanoTime();
-        return dst;
+            final byte[] saveiv = mDecSaveIV;
+            final int ivbyte = source[0] & 0xFF;
+            boolean restore = false;
+            final byte[] tag = mDecTag;
+
+            int lost = 0;
+            int late = 0;
+
+            System.arraycopy(mDecryptIV, 0, saveiv, 0, AES_BLOCK_SIZE);
+
+            final int curIv0 = mDecryptIV[0] & 0xFF;
+            if (((curIv0 + 1) & 0xFF) == ivbyte) {
+                // In order as expected.
+                if (ivbyte > curIv0) {
+                    mDecryptIV[0] = (byte) ivbyte;
+                } else if (ivbyte < curIv0) {
+                    mDecryptIV[0] = (byte) ivbyte;
+                    for (int i = 1; i < AES_BLOCK_SIZE; i++) {
+                        if ((++mDecryptIV[i]) != 0) {
+                            break;
+                        }
+                    }
+                } else {
+                    mRxDecryptErrors.incrementAndGet();
+                    return null;
+                }
+            } else {
+                // This is either out of order or a repeat.
+                int diff = ivbyte - curIv0;
+                if (diff > 128) {
+                    diff -= 256;
+                } else if (diff < -128) {
+                    diff += 256;
+                }
+
+                if ((ivbyte < curIv0) && (diff > -30) && (diff < 0)) {
+                    // Late packet, but no wraparound.
+                    late = 1;
+                    lost = -1;
+                    mDecryptIV[0] = (byte) ivbyte;
+                    restore = true;
+                } else if ((ivbyte > curIv0) && (diff > -30) && (diff < 0)) {
+                    // Last was 0x02, here comes 0xff from last round
+                    late = 1;
+                    lost = -1;
+                    mDecryptIV[0] = (byte) ivbyte;
+                    for (int i = 1; i < AES_BLOCK_SIZE; i++) {
+                        if ((mDecryptIV[i]--) != 0) {
+                            break;
+                        }
+                    }
+                    restore = true;
+                } else if ((ivbyte > curIv0) && (diff > 0)) {
+                    // Lost a few packets, but beyond that we're good.
+                    lost = ivbyte - curIv0 - 1;
+                    mDecryptIV[0] = (byte) ivbyte;
+                } else if ((ivbyte < curIv0) && (diff > 0)) {
+                    // Lost a few packets, and wrapped around
+                    lost = 256 - curIv0 + ivbyte - 1;
+                    mDecryptIV[0] = (byte) ivbyte;
+                    for (int i = 1; i < AES_BLOCK_SIZE; i++) {
+                        if ((++mDecryptIV[i]) != 0) {
+                            break;
+                        }
+                    }
+                } else {
+                    mRxDecryptErrors.incrementAndGet();
+                    return null;
+                }
+
+                if (mDecryptHistory[mDecryptIV[0] & 0xFF] == mDecryptIV[1]) {
+                    System.arraycopy(saveiv, 0, mDecryptIV, 0, AES_BLOCK_SIZE);
+                    mRxDecryptErrors.incrementAndGet();
+                    return null;
+                }
+            }
+
+            ocbDecrypt(source, 4, dst, plainLength, mDecryptIV, tag);
+
+            if (tag[0] != source[1] || tag[1] != source[2] || tag[2] != source[3]) {
+                System.arraycopy(saveiv, 0, mDecryptIV, 0, AES_BLOCK_SIZE);
+                mRxDecryptErrors.incrementAndGet();
+                return null;
+            }
+            mDecryptHistory[mDecryptIV[0] & 0xFF] = mDecryptIV[1];
+
+            if (restore) {
+                System.arraycopy(saveiv, 0, mDecryptIV, 0, AES_BLOCK_SIZE);
+            }
+
+            mUiGood++;
+            mUiLate += late;
+            mUiLost += lost;
+
+            mLastGoodStart = System.nanoTime();
+            return dst;
+        }
     }
 
-    public void ocbDecrypt(byte[] encrypted, byte[] plain, byte[] nonce, byte[] tag) throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
-        final byte[] checksum = new byte[AES_BLOCK_SIZE];
-        final byte[] tmp = new byte[AES_BLOCK_SIZE];
+    public void ocbDecrypt(byte[] encrypted, byte[] plain, byte[] nonce, byte[] tag)
+            throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
+        synchronized (mDecryptLock) {
+            ocbDecrypt(encrypted, 0, plain, encrypted.length, nonce, tag);
+        }
+    }
 
-        final byte[] delta = mEncryptCipher.doFinal(nonce);
+    private void ocbDecrypt(byte[] encrypted, int srcOffset, byte[] plain, int plainLength, byte[] nonce, byte[] tag)
+            throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
+        final byte[] checksum = mDecChecksum;
+        final byte[] tmp = mDecTmp;
+        final byte[] delta = mDecDelta;
+        final byte[] buffer = mDecBuffer;
+        final byte[] pad = mDecPad;
+
+        CryptSupport.ZERO(checksum);
+        mDecryptEncCipher.doFinal(nonce, 0, AES_BLOCK_SIZE, delta, 0);
 
         int offset = 0;
-        int len = encrypted.length;
+        int len = plainLength;
         while (len > AES_BLOCK_SIZE) {
-            final byte[] buffer = new byte[AES_BLOCK_SIZE];
             CryptSupport.S2(delta);
-            System.arraycopy(encrypted, offset, buffer, 0, AES_BLOCK_SIZE);
+            System.arraycopy(encrypted, srcOffset + offset, buffer, 0, AES_BLOCK_SIZE);
 
             CryptSupport.XOR(tmp, delta, buffer);
-            mDecryptCipher.doFinal(tmp, 0, AES_BLOCK_SIZE, tmp);
+            mDecryptCipher.doFinal(tmp, 0, AES_BLOCK_SIZE, buffer, 0);
 
-            CryptSupport.XOR(buffer, delta, tmp);
+            CryptSupport.XOR(buffer, delta, buffer);
             System.arraycopy(buffer, 0, plain, offset, AES_BLOCK_SIZE);
 
             CryptSupport.XOR(checksum, checksum, buffer);
@@ -253,14 +372,14 @@ public class CryptState {
         CryptSupport.S2(delta);
         CryptSupport.ZERO(tmp);
 
-        final long num = len * 8;
+        final long num = (long) len * 8L;
         tmp[AES_BLOCK_SIZE - 2] = (byte) ((num >> 8) & 0xFF);
         tmp[AES_BLOCK_SIZE - 1] = (byte) (num & 0xFF);
         CryptSupport.XOR(tmp, tmp, delta);
 
-        final byte[] pad = mEncryptCipher.doFinal(tmp);
+        mDecryptEncCipher.doFinal(tmp, 0, AES_BLOCK_SIZE, pad, 0);
         CryptSupport.ZERO(tmp);
-        System.arraycopy(encrypted, offset, tmp, 0, len);
+        System.arraycopy(encrypted, srcOffset + offset, tmp, 0, len);
 
         CryptSupport.XOR(tmp, tmp, pad);
         CryptSupport.XOR(checksum, checksum, tmp);
@@ -270,72 +389,85 @@ public class CryptState {
         CryptSupport.S3(delta);
         CryptSupport.XOR(tmp, delta, checksum);
 
-        mEncryptCipher.doFinal(tmp, 0, AES_BLOCK_SIZE, tag);
+        mDecryptEncCipher.doFinal(tmp, 0, AES_BLOCK_SIZE, tag, 0);
     }
 
-    public synchronized byte[] encrypt(final byte[] source, final int length) throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
-        final byte[] tag = new byte[AES_BLOCK_SIZE];
+    public byte[] encrypt(final byte[] source, final int length)
+            throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
+        synchronized (mEncryptLock) {
+            final byte[] tag = mEncTag;
 
-        // First, increase our IV.
-        for (int i = 0; i < AES_BLOCK_SIZE; i++) {
-            if ((++mEncryptIV[i]) != 0) {
-                break;
+            // First, increase our IV.
+            for (int i = 0; i < AES_BLOCK_SIZE; i++) {
+                if ((++mEncryptIV[i]) != 0) {
+                    break;
+                }
             }
+
+            final byte[] dst = new byte[length + 4];
+            ocbEncrypt(source, dst, 4, length, mEncryptIV, tag);
+
+            dst[0] = mEncryptIV[0];
+            dst[1] = tag[0];
+            dst[2] = tag[1];
+            dst[3] = tag[2];
+
+            return dst;
         }
-
-        final byte[] dst = new byte[length + 4];
-        ocbEncrypt(source, dst, length, mEncryptIV, tag);
-
-        System.arraycopy(dst, 0, dst, 4, length);
-        dst[0] = mEncryptIV[0];
-        dst[1] = tag[0];
-        dst[2] = tag[1];
-        dst[3] = tag[2];
-
-        return dst;
     }
 
-    public void ocbEncrypt(byte[] plain, byte[] encrypted, int plainLength, byte[] nonce, byte[] tag) throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
-        final byte[] checksum = new byte[AES_BLOCK_SIZE];
-        final byte[] tmp = new byte[AES_BLOCK_SIZE];
+    public void ocbEncrypt(byte[] plain, byte[] encrypted, int plainLength, byte[] nonce, byte[] tag)
+            throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
+        synchronized (mEncryptLock) {
+            ocbEncrypt(plain, encrypted, 0, plainLength, nonce, tag);
+        }
+    }
 
-        final byte[] delta = mEncryptCipher.doFinal(nonce);
+    private void ocbEncrypt(byte[] plain, byte[] encrypted, int encOffset, int plainLength, byte[] nonce, byte[] tag)
+            throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
+        final byte[] checksum = mEncChecksum;
+        final byte[] tmp = mEncTmp;
+        final byte[] delta = mEncDelta;
+        final byte[] buffer = mEncBuffer;
+        final byte[] pad = mEncPad;
+
+        CryptSupport.ZERO(checksum);
+        mEncryptCipher.doFinal(nonce, 0, AES_BLOCK_SIZE, delta, 0);
 
         int offset = 0;
         int len = plainLength;
         while (len > AES_BLOCK_SIZE) {
-            final byte[] buffer = new byte[AES_BLOCK_SIZE];
             CryptSupport.S2(delta);
             System.arraycopy(plain, offset, buffer, 0, AES_BLOCK_SIZE);
             CryptSupport.XOR(checksum, checksum, buffer);
             CryptSupport.XOR(tmp, delta, buffer);
 
-            mEncryptCipher.doFinal(tmp, 0, AES_BLOCK_SIZE, tmp);
+            mEncryptCipher.doFinal(tmp, 0, AES_BLOCK_SIZE, buffer, 0);
 
-            CryptSupport.XOR(buffer, delta, tmp);
-            System.arraycopy(buffer, 0, encrypted, offset, AES_BLOCK_SIZE);
+            CryptSupport.XOR(buffer, delta, buffer);
+            System.arraycopy(buffer, 0, encrypted, encOffset + offset, AES_BLOCK_SIZE);
             len -= AES_BLOCK_SIZE;
             offset += AES_BLOCK_SIZE;
         }
 
         CryptSupport.S2(delta);
         CryptSupport.ZERO(tmp);
-        final long num = len * 8;
+        final long num = (long) len * 8L;
         tmp[AES_BLOCK_SIZE - 2] = (byte) ((num >> 8) & 0xFF);
         tmp[AES_BLOCK_SIZE - 1] = (byte) (num & 0xFF);
         CryptSupport.XOR(tmp, tmp, delta);
 
-        final byte[] pad = mEncryptCipher.doFinal(tmp);
+        mEncryptCipher.doFinal(tmp, 0, AES_BLOCK_SIZE, pad, 0);
 
         System.arraycopy(plain, offset, tmp, 0, len);
         System.arraycopy(pad, len, tmp, len, AES_BLOCK_SIZE - len);
         CryptSupport.XOR(checksum, checksum, tmp);
         CryptSupport.XOR(tmp, pad, tmp);
 
-        System.arraycopy(tmp, 0, encrypted, offset, len);
+        System.arraycopy(tmp, 0, encrypted, encOffset + offset, len);
         CryptSupport.S3(delta);
         CryptSupport.XOR(tmp, delta, checksum);
-        mEncryptCipher.doFinal(tmp, 0, AES_BLOCK_SIZE, tag);
+        mEncryptCipher.doFinal(tmp, 0, AES_BLOCK_SIZE, tag, 0);
     }
 
     /**
@@ -362,9 +494,9 @@ public class CryptState {
         public static void S3(final byte[] block) {
             final int carry = (block[0] >> SHIFTBITS) & 0x1;
             for (int i = 0; i < AES_BLOCK_SIZE - 1; i++) {
-                block[i] ^= (block[i] << 1) | ((block[i + 1] >> SHIFTBITS) & 0x1);
+                block[i] = (byte) (block[i] ^ ((block[i] << 1) | ((block[i + 1] >> SHIFTBITS) & 0x1)));
             }
-            block[AES_BLOCK_SIZE - 1] ^= ((block[AES_BLOCK_SIZE - 1] << 1) ^ (carry * 0x87));
+            block[AES_BLOCK_SIZE - 1] = (byte) (block[AES_BLOCK_SIZE - 1] ^ ((block[AES_BLOCK_SIZE - 1] << 1) ^ (carry * 0x87)));
         }
 
         public static void ZERO(final byte[] block) {

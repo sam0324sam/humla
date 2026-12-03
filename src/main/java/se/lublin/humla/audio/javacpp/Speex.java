@@ -431,13 +431,17 @@ public class Speex {
 
     public static class SpeexResampler {
         private Pointer mNativeState;
+        private final int[] mInLen = new int[1];
+        private final int[] mOutLen = new int[1];
 
         public SpeexResampler(int channels, int inSampleRate, int outSampleRate, int quality) {
             mNativeState = speex_resampler_init(channels, inSampleRate, outSampleRate, quality, null);
         }
 
         public void resample(short[] in, short[] out) {
-            speex_resampler_process_int(mNativeState, 0, in, new int[] { in.length }, out, new int[] { out.length });
+            mInLen[0] = in.length;
+            mOutLen[0] = out.length;
+            speex_resampler_process_int(mNativeState, 0, in, mInLen, out, mOutLen);
         }
 
         public void destroy() {
@@ -473,9 +477,13 @@ public class Speex {
         public SpeexDecoder() {
             mBits = new Speex.SpeexBits();
             mState = Speex.speex_decoder_init(Speex.speex_lib_get_mode(Speex.SPEEX_MODEID_UWB));
-            IntPointer enh = new IntPointer();
-            enh.put(1);
-            Speex.speex_decoder_ctl(mState, Speex.SPEEX_SET_ENH, enh);
+            IntPointer enh = new IntPointer(1);
+            try {
+                enh.put(1);
+                Speex.speex_decoder_ctl(mState, Speex.SPEEX_SET_ENH, enh);
+            } finally {
+                enh.deallocate();
+            }
         }
 
         @Override

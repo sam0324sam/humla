@@ -39,6 +39,11 @@ public class Opus {
     public static final int OPUS_SET_BITRATE_REQUEST = 4002;
     public static final int OPUS_GET_BITRATE_REQUEST = 4003;
     public static final int OPUS_SET_VBR_REQUEST = 4006;
+    public static final int OPUS_SET_COMPLEXITY_REQUEST = 4010;
+    public static final int OPUS_SET_INBAND_FEC_REQUEST = 4012;
+    public static final int OPUS_SET_PACKET_LOSS_PERC_REQUEST = 4014;
+    public static final int OPUS_SET_SIGNAL_REQUEST = 4024;
+    public static final int OPUS_SIGNAL_VOICE = 3001;
 
     public static native int opus_decoder_get_size(int channels);
     public static native Pointer opus_decoder_create(int fs, int channels, IntPointer error);
@@ -77,9 +82,15 @@ public class Opus {
 
         public OpusDecoder(int sampleRate, int channels) throws NativeAudioException {
             IntPointer error = new IntPointer(1);
-            error.put(0);
-            mState = opus_decoder_create(sampleRate, channels, error);
-            if(error.get() < 0) throw new NativeAudioException("Opus decoder initialization failed with error: "+error.get());
+            try {
+                error.put(0);
+                mState = opus_decoder_create(sampleRate, channels, error);
+                if (error.get() < 0) {
+                    throw new NativeAudioException("Opus decoder initialization failed with error: " + error.get());
+                }
+            } finally {
+                error.deallocate();
+            }
         }
 
         @Override

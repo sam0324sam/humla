@@ -18,21 +18,26 @@
 package se.lublin.humla.net;
 
 import android.net.SSLCertificateSocketFactory;
-import android.os.Build;
 import android.util.Log;
 
 import com.google.protobuf.Message;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.net.ConnectException;
 import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.security.cert.X509Certificate;
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLSocket;
 
+import se.lublin.humla.model.Server;
 import se.lublin.humla.util.HumlaException;
 
 /**
@@ -41,16 +46,22 @@ import se.lublin.humla.util.HumlaException;
  */
 public class HumlaTCP extends HumlaNetworkThread {
     private static final String TAG = HumlaTCP.class.getName();
+    private static final int MAX_PACKET_SIZE = 8 * 1024 * 1024; // 8MB upper bound to prevent OOM
+    private static final HumlaTCPMessageType[] MESSAGE_TYPES = HumlaTCPMessageType.values();
+
     private final HumlaSSLSocketFactory mSocketFactory;
-    private String mHost;
-    private int mPort;
-    private boolean mUseTor;
-    private SSLSocket mTCPSocket;
-    private DataInputStream mDataInput;
-    private DataOutputStream mDataOutput;
-    private boolean mRunning;
-    private boolean mConnected;
-    private TCPConnectionListener mListener;
+    private volatile Server mServer;
+    private volatile String mHost;
+    private volatile int mPort;
+    private volatile boolean mUseTor;
+    private volatile int mSoTimeoutMs = 60_000;
+    private volatile SSLSocket mTCPSocket;
+    private volatile DataInputStream mDataInput;
+    private volatile DataOutputStream mDataOutput;
+    private volatile boolean mRunning;
+    private volatile boolean mConnected;
+    private volatile TCPConnectionListener mListener;
+    private final AtomicBoolean mDisconnectNotified = new AtomicBoolean(false);
 
     public HumlaTCP(HumlaSSLSocketFactory socketFactory) {
         mSocketFactory = socketFactory;
@@ -60,11 +71,43 @@ public class HumlaTCP extends HumlaNetworkThread {
         mListener = listener;
     }
 
+    public void setSoTimeoutMs(int timeoutMs) {
+        mSoTimeoutMs = Math.max(15_000, timeoutMs);
+        SSLSocket socket = mTCPSocket;
+        if (socket != null && !socket.isClosed()) {
+            try {
+                socket.setSoTimeout(mSoTimeoutMs);
+            } catch (SocketException e) {
+                Log.w(TAG, "Failed updating socket read timeout", e);
+            }
+        }
+    }
+
+    public String getHost() {
+        return mHost;
+    }
+
+    public int getPort() {
+        return mPort;
+    }
+
     public void connect(String host, int port, boolean useTor) throws ConnectException {
-        if(mRunning) throw new ConnectException("TCP connection already established!");
+        if (mRunning) throw new ConnectException("TCP connection already established!");
+        mServer = null;
         mHost = host;
         mPort = port;
         mUseTor = useTor;
+        mDisconnectNotified.set(false);
+        startThreads();
+    }
+
+    public void connect(Server server, boolean useTor) throws ConnectException {
+        if (mRunning) throw new ConnectException("TCP connection already established!");
+        mServer = server;
+        mHost = server.getHost();
+        mPort = server.getPort();
+        mUseTor = useTor;
+        mDisconnectNotified.set(false);
         startThreads();
     }
 
@@ -72,197 +115,254 @@ public class HumlaTCP extends HumlaNetworkThread {
         return mRunning;
     }
 
+    @Override
     public void run() {
         mRunning = true;
         try {
-            Log.i(TAG, "Connecting");
-
-            if(mUseTor)
-                mTCPSocket = mSocketFactory.createTorSocket(mHost, mPort, HumlaConnection.TOR_HOST, HumlaConnection.TOR_PORT);
-            else
-                mTCPSocket = mSocketFactory.createSocket(mHost, mPort);
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) { // SNI support requires at least API 17
-                SSLCertificateSocketFactory scsf = (SSLCertificateSocketFactory) SSLCertificateSocketFactory.getDefault(0);
-                scsf.setHostname(mTCPSocket, mHost);
+            // Perform SRV resolution on this background network thread (never blocks UI Main Thread)
+            Server server = mServer;
+            if (server != null) {
+                mHost = server.getSrvHost();
+                mPort = server.getSrvPort();
             }
 
-            mTCPSocket.setKeepAlive(true);
-            mTCPSocket.startHandshake();
+            Log.i(TAG, "Connecting to " + mHost + ":" + mPort);
+
+            SSLSocket socket;
+            if (mUseTor) {
+                socket = mSocketFactory.createTorSocket(mHost, mPort, HumlaConnection.TOR_HOST, HumlaConnection.TOR_PORT);
+            } else {
+                socket = mSocketFactory.createSocket(mHost, mPort);
+            }
+            mTCPSocket = socket;
+
+            SSLCertificateSocketFactory scsf = (SSLCertificateSocketFactory) SSLCertificateSocketFactory.getDefault(0);
+            scsf.setHostname(socket, mHost);
+
+            socket.setTcpNoDelay(true);
+            socket.setKeepAlive(true);
+            socket.setSoTimeout(mSoTimeoutMs);
+            socket.startHandshake();
 
             Log.v(TAG, "Started handshake");
 
-            mDataInput = new DataInputStream(mTCPSocket.getInputStream());
-            mDataOutput = new DataOutputStream(mTCPSocket.getOutputStream());
+            mDataInput = new DataInputStream(socket.getInputStream());
+            mDataOutput = new DataOutputStream(socket.getOutputStream());
 
             Log.v(TAG, "Now listening");
             mConnected = true;
 
-            if(mListener != null) {
+            final TCPConnectionListener establishedListener = mListener;
+            if (establishedListener != null) {
                 executeOnMainThread(new Runnable() {
                     @Override
                     public void run() {
-                        mListener.onTCPConnectionEstablished();
+                        establishedListener.onTCPConnectionEstablished();
                     }
                 });
             }
 
-            while(mConnected) {
+            while (mConnected && mRunning) {
                 final short messageType = mDataInput.readShort();
                 final int messageLength = mDataInput.readInt();
+                if (messageLength < 0 || messageLength > MAX_PACKET_SIZE) {
+                    throw new IOException("Invalid TCP packet length: " + messageLength);
+                }
                 final byte[] data = new byte[messageLength];
                 mDataInput.readFully(data);
 
-                if (messageType < 0 || messageType > (HumlaTCPMessageType.values().length - 1)) {
+                if (messageType < 0 || messageType >= MESSAGE_TYPES.length) {
                     Log.w(TAG, "Got unsupported messageType: " + messageType);
                     continue;
                 }
 
-                final HumlaTCPMessageType tcpMessageType = HumlaTCPMessageType.values()[messageType];
-                if (mListener != null) {
-                    executeOnMainThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            mListener.onTCPMessageReceived(tcpMessageType, messageLength, data);
-                        }
-                    });
+                final HumlaTCPMessageType tcpMessageType = MESSAGE_TYPES[messageType];
+                final TCPConnectionListener listener = mListener;
+                if (listener != null) {
+                    if (tcpMessageType == HumlaTCPMessageType.UDPTunnel) {
+                        // Direct network-thread dispatch for TCP-tunneled voice (never hops through Main Thread)
+                        listener.onTCPMessageReceived(tcpMessageType, messageLength, data);
+                    } else {
+                        executeOnMainThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                listener.onTCPMessageReceived(tcpMessageType, messageLength, data);
+                            }
+                        });
+                    }
                 }
             }
-        } catch (SocketException e) {
-            error("Could not open a connection to the host", e);
+        } catch (UnknownHostException e) {
+            error("Could not resolve host", e, HumlaException.HumlaDisconnectReason.DNS_FAILED);
+        } catch (SocketTimeoutException e) {
+            if (!mConnected) {
+                error("Connection timed out", e, HumlaException.HumlaDisconnectReason.CONNECT_TIMEOUT);
+            } else {
+                error("TCP read timed out", e, HumlaException.HumlaDisconnectReason.PING_TIMEOUT);
+            }
         } catch (SSLHandshakeException e) {
-            // Try and verify certificate manually.
-            if(mSocketFactory.getServerChain() != null && mListener != null) {
-                if(!mRunning) return;
+            final X509Certificate[] chain = mSocketFactory.getServerChain();
+            final TCPConnectionListener listener = mListener;
+            if (chain != null && listener != null) {
+                if (!mRunning) return;
+                // Mark disconnect notified so finally block does not double-fire onTCPConnectionDisconnect
+                mDisconnectNotified.set(true);
                 executeOnMainThread(new Runnable() {
                     @Override
                     public void run() {
-                        mListener.onTLSHandshakeFailed(mSocketFactory.getServerChain());
+                        listener.onTLSHandshakeFailed(chain);
                     }
                 });
             } else {
-                error("Could not verify host certificate", e);
+                error("Could not verify host certificate", e, HumlaException.HumlaDisconnectReason.TLS_HANDSHAKE_FAILED);
             }
+        } catch (EOFException e) {
+            error("Connection closed by remote host", e, HumlaException.HumlaDisconnectReason.SOCKET_EOF);
+        } catch (SocketException e) {
+            error("Socket error while communicating with host", e, HumlaException.HumlaDisconnectReason.SOCKET_IO_ERROR);
         } catch (IOException e) {
-            error("An error occurred when communicating with the host", e);
+            error("An error occurred when communicating with the host", e, HumlaException.HumlaDisconnectReason.SOCKET_IO_ERROR);
         } finally {
             mConnected = false;
-            try {
-                if (mDataInput != null) mDataInput.close();
-                if (mDataOutput != null) mDataOutput.close();
-                if (mTCPSocket != null) mTCPSocket.close();
-            } catch (IOException e) {
-                e.printStackTrace();
-            }
+            closeQuietly();
             mRunning = false;
-
-            executeOnMainThread(new Runnable() {
-                @Override
-                public void run() {
-                    mListener.onTCPConnectionDisconnect();
-                }
-            });
+            notifyDisconnectOnce();
             stopThreads();
+        }
+    }
+
+    private void closeQuietly() {
+        try {
+            if (mDataInput != null) mDataInput.close();
+        } catch (IOException ignored) {
+        }
+        try {
+            if (mDataOutput != null) mDataOutput.close();
+        } catch (IOException ignored) {
+        }
+        try {
+            if (mTCPSocket != null) mTCPSocket.close();
+        } catch (IOException ignored) {
+        }
+    }
+
+    private void notifyDisconnectOnce() {
+        if (mDisconnectNotified.compareAndSet(false, true)) {
+            final TCPConnectionListener listener = mListener;
+            if (listener != null) {
+                executeOnMainThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        listener.onTCPConnectionDisconnect();
+                    }
+                });
+            }
         }
     }
 
     /**
      * Attempts to send a protobuf message over TCP. Thread-safe, executes on a single threaded executor.
-     * @param message The message to send.
-     * @param messageType The type of the message to send.
      */
     public void sendMessage(final Message message, final HumlaTCPMessageType messageType) {
+        if (!mConnected || !mRunning) {
+            return;
+        }
         executeOnSendThread(new Runnable() {
             @Override
             public void run() {
-                if (!HumlaConnection.UNLOGGED_MESSAGES.contains(messageType))
-                    Log.v(TAG, "OUT: " + messageType);
-                try {
-                    mDataOutput.writeShort(messageType.ordinal());
-                    mDataOutput.writeInt(message.getSerializedSize());
-                    message.writeTo(mDataOutput);
-                } catch (IOException e) {
-                    e.printStackTrace();
-                    // TODO handle
+                DataOutputStream out = mDataOutput;
+                if (!mConnected || out == null) {
+                    return;
                 }
-            }
-        });
-    }
-    /**
-     * Attempts to send a protobuf message over TCP. Thread-safe, executes on a single threaded executor.
-     * @param message The data to send.
-     * @param length The length of the byte array.
-     * @param messageType The type of the message to send.
-     */
-    public void sendMessage(final byte[] message, final int length, final HumlaTCPMessageType messageType) {
-        executeOnSendThread(new Runnable() {
-            @Override
-            public void run() {
-                if (!HumlaConnection.UNLOGGED_MESSAGES.contains(messageType))
+                if (!HumlaConnection.UNLOGGED_MESSAGES.contains(messageType)) {
                     Log.v(TAG, "OUT: " + messageType);
+                }
                 try {
-                    mDataOutput.writeShort(messageType.ordinal());
-                    mDataOutput.writeInt(length);
-                    mDataOutput.write(message, 0, length);
+                    out.writeShort(messageType.ordinal());
+                    out.writeInt(message.getSerializedSize());
+                    message.writeTo(out);
+                    out.flush();
                 } catch (IOException e) {
-                    e.printStackTrace();
+                    Log.w(TAG, "TCP sendMessage(protobuf) failed: " + e.getMessage());
+                    error("Failed to write TCP message", e, HumlaException.HumlaDisconnectReason.SOCKET_IO_ERROR);
+                    closeQuietly();
                 }
             }
         });
     }
 
     /**
-     * Attempts to disconnect gracefully on the Tx thread.
-     * Disconnects interrupt the socket listening on the Tx thread, suppressing any exceptions
-     * caused by this request. Any remaining protobuf messages will be dispatched first.
-     *
+     * Attempts to send raw bytes over TCP (e.g. UDPTunnel). Thread-safe, executes on a single threaded executor.
+     */
+    public void sendMessage(final byte[] message, final int length, final HumlaTCPMessageType messageType) {
+        if (!mConnected || !mRunning) {
+            return;
+        }
+        // Defensive copy so callers (such as AudioHandler's reusable buffer) can safely reuse the input array
+        final byte[] payload = Arrays.copyOf(message, length);
+        executeOnSendThread(new Runnable() {
+            @Override
+            public void run() {
+                DataOutputStream out = mDataOutput;
+                if (!mConnected || out == null) {
+                    return;
+                }
+                if (!HumlaConnection.UNLOGGED_MESSAGES.contains(messageType)) {
+                    Log.v(TAG, "OUT: " + messageType);
+                }
+                try {
+                    out.writeShort(messageType.ordinal());
+                    out.writeInt(length);
+                    out.write(payload, 0, length);
+                    out.flush();
+                } catch (IOException e) {
+                    Log.w(TAG, "TCP sendMessage(raw) failed: " + e.getMessage());
+                    error("Failed to write TCP message", e, HumlaException.HumlaDisconnectReason.SOCKET_IO_ERROR);
+                    closeQuietly();
+                }
+            }
+        });
+    }
+
+    /**
+     * Attempts to disconnect gracefully.
      * Suppresses all future errors on this connection.
      */
     public void disconnect() {
         if (!mRunning) return;
 
         mRunning = false;
+        mConnected = false;
         executeOnSendThread(new Runnable() {
             @Override
             public void run() {
-                try {
-                    if (mTCPSocket != null)
-                        mTCPSocket.close();
-                } catch (IOException e) {
-                    e.printStackTrace();
-                }
+                closeQuietly();
             }
         });
+        notifyDisconnectOnce();
+    }
 
-        if(mListener != null) {
+    private void error(String desc, Exception e, HumlaException.HumlaDisconnectReason reason) {
+        if (!mRunning) {
+            return; // Don't handle errors post-disconnection.
+        }
+        final HumlaException ce = new HumlaException(desc, e, reason);
+        final TCPConnectionListener listener = mListener;
+        if (listener != null) {
             executeOnMainThread(new Runnable() {
                 @Override
                 public void run() {
-                    mListener.onTCPConnectionDisconnect();
+                    listener.onTCPConnectionFailed(ce);
                 }
             });
         }
     }
 
-    private void error(String desc, Exception e) {
-        if (!mRunning)
-            return; // Don't handle errors post-disconnection.
-        final HumlaException ce = new HumlaException(desc, e,
-                HumlaException.HumlaDisconnectReason.CONNECTION_ERROR);
-        if(mListener != null)
-            executeOnMainThread(new Runnable() {
-                @Override
-                public void run() {
-                    mListener.onTCPConnectionFailed(ce);
-                }
-            });
-    }
-
     public interface TCPConnectionListener {
-        public void onTCPConnectionEstablished();
-        public void onTLSHandshakeFailed(X509Certificate[] chain);
-        public void onTCPConnectionFailed(HumlaException e);
-        public void onTCPConnectionDisconnect();
-        public void onTCPMessageReceived(HumlaTCPMessageType type, int length, byte[] data);
+        void onTCPConnectionEstablished();
+        void onTLSHandshakeFailed(X509Certificate[] chain);
+        void onTCPConnectionFailed(HumlaException e);
+        void onTCPConnectionDisconnect();
+        void onTCPMessageReceived(HumlaTCPMessageType type, int length, byte[] data);
     }
 }

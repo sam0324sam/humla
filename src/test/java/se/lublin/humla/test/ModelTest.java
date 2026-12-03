@@ -47,4 +47,26 @@ public class ModelTest extends TestCase {
         assertEquals("Moving a user to a subchannel does not change the recursive user count of the root", 2, root.getSubchannelUserCount());
         assertEquals("Subchannel user count is sane", 2, sub.getUsers().size());
     }
+
+    public void testUserEqualsAndHashCodeContract() {
+        User u1 = new User(42, "Alice");
+        User u2 = new User(42, "Alice");
+        u2.setUserId(99);
+        User u3 = new User(43, "Bob");
+
+        assertEquals(u1, u2);
+        assertEquals("Equal users must have identical hashCode based on session", u1.hashCode(), u2.hashCode());
+        assertFalse(u1.equals(u3));
+        assertFalse("Unregistered users with distinct sessions should have distinct hashCodes",
+                u1.hashCode() == u3.hashCode());
+    }
+
+    public void testChannelNullNameCompareToDoesNotThrow() {
+        Channel c1 = new Channel(1, false);
+        Channel c2 = new Channel(2, false);
+        c2.setName("General");
+        assertTrue(c1.compareTo(c2) < 0);
+        assertTrue(c2.compareTo(c1) > 0);
+        assertEquals(0, c1.compareTo(new Channel(3, false)));
+    }
 }

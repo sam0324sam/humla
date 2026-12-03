@@ -39,24 +39,27 @@ public class PreprocessingEncoder implements IEncoder {
         mPreprocessor = new Speex.SpeexPreprocessState(frameSize, sampleRate);
 
         IntPointer arg = new IntPointer(1);
+        try {
+            arg.put(0);
+            mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_VAD, arg);
+            arg.put(1);
+            mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_AGC, arg);
+            mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_DENOISE, arg);
+            mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_DEREVERB, arg);
 
-        arg.put(0);
-        mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_VAD, arg);
-        arg.put(1);
-        mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_AGC, arg);
-        mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_DENOISE, arg);
-        mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_DEREVERB, arg);
+            arg.put(30000);
+            mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_AGC_TARGET, arg);
 
-        arg.put(30000);
-        mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_AGC_TARGET, arg);
+            // Maximum ambient noise attenuation: -30 dB for heavy vehicle/wind noise rejection
+            arg.put(-30);
+            mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_NOISE_SUPPRESS, arg);
 
-        // Maximum ambient noise attenuation: -30 dB for heavy vehicle/wind noise rejection
-        arg.put(-30);
-        mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_NOISE_SUPPRESS, arg);
-
-        // Increase VAD difficulty
-        arg.put(99);
-        mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_GET_PROB_START, arg);
+            // Increase VAD difficulty
+            arg.put(99);
+            mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_PROB_START, arg);
+        } finally {
+            arg.deallocate();
+        }
     }
 
     @Override

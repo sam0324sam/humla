@@ -54,7 +54,7 @@ public class HumlaCertificateGenerator {
         KeyPair keyPair = generator.generateKeyPair();
 
         SubjectPublicKeyInfo publicKeyInfo = SubjectPublicKeyInfo.getInstance(keyPair.getPublic().getEncoded());
-        ContentSigner signer = new JcaContentSignerBuilder("SHA1withRSA").setProvider(provider).build(keyPair.getPrivate());
+        ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").setProvider(provider).build(keyPair.getPrivate());
 
         Date startDate = new Date();
         Calendar calendar = Calendar.getInstance();

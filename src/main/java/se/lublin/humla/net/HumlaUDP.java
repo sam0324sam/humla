@@ -27,8 +27,9 @@ import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.crypto.BadPaddingException;
 import javax.crypto.IllegalBlockSizeException;
@@ -36,28 +37,32 @@ import javax.crypto.ShortBufferException;
 
 /**
  * Class to maintain and receive packets from the UDP connection to a Mumble server.
- * Public interface is not thread safe.
  */
 public class HumlaUDP implements Runnable {
     private static final String TAG = HumlaUDP.class.getName();
 
     private static final int BUFFER_SIZE = 2048;
+    private static final int SEND_QUEUE_CAPACITY = 32;
+    private static final int MAX_CONSECUTIVE_SEND_ERRORS = 3;
+
     private final CryptState mCryptState;
 
-    private DatagramSocket mUDPSocket;
-    private UDPConnectionListener mListener;
-    private String mHost;
-    private int mPort;
-    private InetAddress mResolvedHost;
-    private boolean mConnected;
+    private volatile DatagramSocket mUDPSocket;
+    private final UDPConnectionListener mListener;
+    private volatile String mHost;
+    private volatile int mPort;
+    private volatile InetAddress mResolvedHost;
+    private volatile boolean mConnected;
+    private volatile boolean mStopping;
+    private final AtomicBoolean mErrorReported = new AtomicBoolean(false);
 
     /** Main datagram thread hosting this runnable. */
-    private final Thread mDatagramThread;
+    private Thread mDatagramThread;
 
     /** Handler to invoke listener callback invocations on. */
     private final Handler mCallbackHandler;
 
-    /** Unbounded queue of outgoing packets to be sent. */
+    /** Bounded queue of outgoing packets to be sent (drops oldest voice packet when congested). */
     private final BlockingQueue<DatagramPacket> mSendQueue;
 
     /**
@@ -67,44 +72,66 @@ public class HumlaUDP implements Runnable {
      * @param callbackHandler Handler to post listener invocations on.
      */
     public HumlaUDP(@NotNull CryptState cryptState, @NotNull UDPConnectionListener listener,
-                     @NotNull Handler callbackHandler) {
+                    @NotNull Handler callbackHandler) {
         mCryptState = cryptState;
         mListener = listener;
         mCallbackHandler = callbackHandler;
-        mDatagramThread = new Thread(this);
-        mSendQueue = new LinkedBlockingQueue<>();
+        mSendQueue = new ArrayBlockingQueue<>(SEND_QUEUE_CAPACITY);
     }
 
-    public void connect(@NotNull String host, @NotNull int port) {
+    public void connect(@NotNull String host, int port) {
         mHost = host;
         mPort = port;
+        mStopping = false;
+        mErrorReported.set(false);
+        mDatagramThread = new Thread(this, "HumlaUDP");
         mDatagramThread.start();
     }
 
     public boolean isRunning() {
-        return mConnected;
+        return mConnected && !mStopping;
+    }
+
+    private void reportConnectionError(final Exception e) {
+        if (mStopping) {
+            return;
+        }
+        if (mErrorReported.compareAndSet(false, true) && mListener != null) {
+            mCallbackHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    mListener.onUDPConnectionError(e);
+                }
+            });
+        }
     }
 
     @Override
     public void run() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
         Thread outgoingConsumerThread = null;
-        mConnected = true;
         try {
             mResolvedHost = InetAddress.getByName(mHost);
-            mUDPSocket = new DatagramSocket();
-
-            mUDPSocket.connect(mResolvedHost, mPort);
+            if (mStopping) {
+                return;
+            }
+            DatagramSocket socket = new DatagramSocket();
+            mUDPSocket = socket;
+            socket.connect(mResolvedHost, mPort);
+            if (mStopping) {
+                return;
+            }
+            mConnected = true;
             Log.d(TAG, "Created socket");
 
             // Start outgoing consumer once the UDP socket is open, as a child thread.
-            final OutgoingConsumer outgoingConsumer = new OutgoingConsumer(mUDPSocket, mSendQueue);
-            outgoingConsumerThread = new Thread(outgoingConsumer);
+            final OutgoingConsumer outgoingConsumer = new OutgoingConsumer(socket, mSendQueue);
+            outgoingConsumerThread = new Thread(outgoingConsumer, "HumlaUDPOut");
             outgoingConsumerThread.start();
 
             final DatagramPacket packet = new DatagramPacket(new byte[BUFFER_SIZE], BUFFER_SIZE);
-            while (mConnected) {
-                mUDPSocket.receive(packet);
+            while (mConnected && !mStopping) {
+                socket.receive(packet);
                 final byte[] data = packet.getData();
                 final int length = packet.getLength();
 
@@ -114,6 +141,7 @@ public class HumlaUDP implements Runnable {
                 }
                 if (length < 5) {
                     Log.d(TAG, "Packet too short, discarding");
+                    mCryptState.recordDecryptError();
                     continue;
                 }
 
@@ -122,10 +150,10 @@ public class HumlaUDP implements Runnable {
 
                     if (mListener != null) {
                         if (buffer != null) {
-                            // Direct dispatch on the AUDIO-priority UDP thread (bypasses UI Main Thread queue & eliminates 50 Runnable allocs/sec)
+                            // Direct dispatch on the AUDIO-priority UDP thread (bypasses UI Main Thread queue)
                             mListener.onUDPDataReceived(buffer);
-                        } else if (mCryptState.getLastGoodElapsed() > 5000000 &&
-                                mCryptState.getLastRequestElapsed() > 5000000) {
+                        } else if (mCryptState.getLastGoodElapsed() > 5_000_000L &&
+                                mCryptState.getLastRequestElapsed() > 5_000_000L) {
                             mCryptState.resetLastRequestTime();
                             mCallbackHandler.post(new Runnable() {
                                 @Override
@@ -139,35 +167,30 @@ public class HumlaUDP implements Runnable {
                         }
                     }
                 } catch (BadPaddingException | IllegalBlockSizeException | ShortBufferException e) {
+                    mCryptState.recordDecryptError();
                     Log.d(TAG, "Discarding packet", e);
                 }
             }
         } catch (final IOException e) {
-            // If mConnected is false, then this is a user-triggered disconnection. Report no error.
-            if (mConnected) {
-                Log.d(TAG, "UDP socket closed unexpectedly");
-                mCallbackHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        mListener.onUDPConnectionError(e);
-                    }
-                });
+            if (!mStopping) {
+                Log.w(TAG, "UDP socket error: " + e.getMessage());
+                reportConnectionError(e);
             } else {
                 Log.d(TAG, "UDP socket closed in response to user disconnect");
             }
         } finally {
             mConnected = false;
 
-            // We want to interrupt the outgoing queue consumer thread to avoid sends after socket
-            // cleanup. Blocking shouldn't be necessary.
             if (outgoingConsumerThread != null) {
                 outgoingConsumerThread.interrupt();
             }
 
-            // Clear the outgoing queue, in case the caller decides to reconnect with the same socket.
             mSendQueue.clear();
 
-            mUDPSocket.close();
+            DatagramSocket socket = mUDPSocket;
+            if (socket != null) {
+                socket.close();
+            }
         }
     }
 
@@ -176,26 +199,26 @@ public class HumlaUDP implements Runnable {
             Log.w(TAG, "Invalid cryptstate prior to sendMessage call.");
             return;
         }
-        if (!mConnected) {
-            Log.w(TAG, "Tried to send UDP message without an active connection.");
+        if (!mConnected || mStopping) {
+            return;
+        }
+        InetAddress host = mResolvedHost;
+        if (host == null) {
             return;
         }
 
         try {
             byte[] encryptedData = mCryptState.encrypt(data, length);
             final DatagramPacket packet = new DatagramPacket(encryptedData, encryptedData.length);
-            packet.setAddress(mResolvedHost);
+            packet.setAddress(host);
             packet.setPort(mPort);
-            mSendQueue.add(packet);
-        } catch (BadPaddingException e) {
-            // TODO
-            e.printStackTrace();
-        } catch (IllegalBlockSizeException e) {
-            // TODO
-            e.printStackTrace();
-        } catch (ShortBufferException e) {
-            // TODO
-            e.printStackTrace();
+            // Bounded send queue: if full, drop oldest stale voice packet rather than growing unboundedly
+            if (!mSendQueue.offer(packet)) {
+                mSendQueue.poll();
+                mSendQueue.offer(packet);
+            }
+        } catch (BadPaddingException | IllegalBlockSizeException | ShortBufferException e) {
+            Log.w(TAG, "Failed encrypting outgoing UDP packet", e);
         }
     }
 
@@ -203,10 +226,11 @@ public class HumlaUDP implements Runnable {
      * Lazy, non-blocking idempotent disconnect.
      */
     public void disconnect() {
+        mStopping = true;
         mConnected = false;
-        // Closing a socket will trigger an IOException on the consumer thread.
-        if (mUDPSocket != null) {
-            mUDPSocket.close();
+        DatagramSocket socket = mUDPSocket;
+        if (socket != null) {
+            socket.close();
         }
     }
 
@@ -221,9 +245,9 @@ public class HumlaUDP implements Runnable {
     }
 
     /**
-     * Runnable that reads from a shared blocking queue, dispatching datagrams when available.
+     * Runnable that reads from a shared bounded blocking queue, dispatching datagrams when available.
      */
-    private static class OutgoingConsumer implements Runnable {
+    private class OutgoingConsumer implements Runnable {
         private final DatagramSocket mSocket;
         private final BlockingQueue<DatagramPacket> mQueue;
 
@@ -237,16 +261,25 @@ public class HumlaUDP implements Runnable {
         public void run() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
             Log.d(TAG, "Datagram outbox consumer active");
-            boolean interrupted = false;
-            while (!interrupted) {
+            int consecutiveErrors = 0;
+            while (!mStopping && !Thread.currentThread().isInterrupted()) {
                 try {
                     DatagramPacket packet = mQueue.take();
                     mSocket.send(packet);
+                    consecutiveErrors = 0;
                 } catch (IOException e) {
-                    e.printStackTrace();
+                    if (mStopping) {
+                        break;
+                    }
+                    consecutiveErrors++;
+                    Log.w(TAG, "UDP send failed (" + consecutiveErrors + "): " + e.getMessage());
+                    if (consecutiveErrors >= MAX_CONSECUTIVE_SEND_ERRORS) {
+                        reportConnectionError(e);
+                        mSocket.close();
+                        break;
+                    }
                 } catch (InterruptedException e) {
-                    // Our datagram thread interrupted us. We should stop reading.
-                    interrupted = true;
+                    break;
                 }
             }
             Log.d(TAG, "Datagram outbox consumer shutdown");

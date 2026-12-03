@@ -22,7 +22,10 @@ import android.media.AudioRecord;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.AutomaticGainControl;
 import android.media.audiofx.NoiseSuppressor;
+import android.os.Build;
 import android.util.Log;
+
+import java.util.concurrent.atomic.AtomicLong;
 
 import se.lublin.humla.exception.AudioInitializationException;
 import se.lublin.humla.exception.NativeAudioException;
@@ -33,20 +36,26 @@ import se.lublin.humla.protocol.AudioHandler;
  */
 public class AudioInput implements Runnable {
     private static final String TAG = AudioInput.class.getName();
+    private static final long STOP_JOIN_TIMEOUT_MS = 1500L;
+    private static final int MAX_STALE_DRAIN_FRAMES = 64;
 
     public static final int[] SAMPLE_RATES = {48000, 44100, 16000, 8000};
 
     // AudioRecord state
-    private AudioInputListener mListener;
+    private final AudioInputListener mListener;
     private AudioRecord mAudioRecord;
     private final String mEchoCancellationMethod;
     private AcousticEchoCanceler aec;
     private NoiseSuppressor mNoiseSuppressor;
     private AutomaticGainControl mAgc;
+    private boolean mHardwareNsEnabled;
+    private boolean mHardwareAgcEnabled;
     private final int mFrameSize;
+    private final short[] mDrainScratch;
 
     private Thread mRecordThread;
     private volatile boolean mRecording;
+    private final AtomicLong mReadErrorCount = new AtomicLong(0);
 
     public AudioInput(AudioInputListener listener, int audioSource, int targetSampleRate,
                       String echoCancellationMethod)
@@ -55,9 +64,6 @@ public class AudioInput implements Runnable {
         this.mEchoCancellationMethod = echoCancellationMethod;
 
         // Attempt to construct an AudioRecord with the target sample rate first.
-        // If it fails, keep producing AudioRecord instances until we find one that initializes
-        // correctly. Maybe one day Android will let us probe for supported sample rates, as we
-        // aren't even guaranteed that 44100hz will work across all devices.
         for (int i = 0; i < SAMPLE_RATES.length + 1; i++) {
             int sampleRate = i == 0 ? targetSampleRate : SAMPLE_RATES[i - 1];
             try {
@@ -76,26 +82,31 @@ public class AudioInput implements Runnable {
             throw new AudioInitializationException("Unable to initialize AudioInput.");
         }
 
-        int sampleRate = getSampleRate();
+        int sampleRate = mAudioRecord.getSampleRate();
         // FIXME: does not work properly if 10ms frames cannot be represented as integers
         mFrameSize = (sampleRate * AudioHandler.FRAME_SIZE) / AudioHandler.SAMPLE_RATE;
+        mDrainScratch = new short[mFrameSize];
     }
 
     private static AudioRecord setupAudioRecord(int sampleRate, int audioSource) throws AudioInitializationException {
         int minBufferSize = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO,
-                                                                AudioFormat.ENCODING_PCM_16BIT);
-        if (minBufferSize <= 0)
+                AudioFormat.ENCODING_PCM_16BIT);
+        if (minBufferSize <= 0) {
             throw new AudioInitializationException("Invalid buffer size returned (unsupported sample rate).");
+        }
+
+        int frameSize = (sampleRate * AudioHandler.FRAME_SIZE) / AudioHandler.SAMPLE_RATE;
+        int bufferSize = Math.max(minBufferSize * 2, frameSize * 2 * 4);
 
         AudioRecord audioRecord;
         try {
             audioRecord = new AudioRecord(audioSource, sampleRate, AudioFormat.CHANNEL_IN_MONO,
-                                                 AudioFormat.ENCODING_PCM_16BIT, minBufferSize);
-        } catch (IllegalArgumentException e) {
+                    AudioFormat.ENCODING_PCM_16BIT, bufferSize);
+        } catch (IllegalArgumentException | SecurityException e) {
             throw new AudioInitializationException(e);
         }
 
-        if(audioRecord.getState() == AudioRecord.STATE_UNINITIALIZED) {
+        if (audioRecord.getState() == AudioRecord.STATE_UNINITIALIZED) {
             audioRecord.release();
             throw new AudioInitializationException("AudioRecord failed to initialize!");
         }
@@ -104,7 +115,7 @@ public class AudioInput implements Runnable {
     }
 
     private boolean enableEchoCancellation() {
-        if (mEchoCancellationMethod.equals("system") /* android.media.audiofx.AcousticEchoCanceler */) {
+        if ("system".equals(mEchoCancellationMethod)) {
             if (!AcousticEchoCanceler.isAvailable()) {
                 Log.e(TAG, "could not enable system AEC: not available");
                 return false;
@@ -119,7 +130,7 @@ public class AudioInput implements Runnable {
             }
             aec.setEnabled(true);
             return true;
-        } else if (mEchoCancellationMethod.equals("none")) {
+        } else if (mEchoCancellationMethod == null || "none".equals(mEchoCancellationMethod)) {
             Log.w(TAG, "echocancellation not enabled by user");
         } else {
             Log.w(TAG, "ignoring unknown echocancellation method: " + mEchoCancellationMethod);
@@ -131,6 +142,8 @@ public class AudioInput implements Runnable {
      * Initializes hardware-level audio post-processing (Noise Suppression and AGC).
      */
     private void setupHardwareAudioEffects() {
+        mHardwareNsEnabled = false;
+        mHardwareAgcEnabled = false;
         if (mAudioRecord == null) return;
         int sessionId = mAudioRecord.getAudioSessionId();
 
@@ -143,7 +156,8 @@ public class AudioInput implements Runnable {
                 mNoiseSuppressor = NoiseSuppressor.create(sessionId);
                 if (mNoiseSuppressor != null) {
                     mNoiseSuppressor.setEnabled(true);
-                    Log.i(TAG, "Hardware NoiseSuppressor enabled on session: " + sessionId);
+                    mHardwareNsEnabled = mNoiseSuppressor.getEnabled();
+                    Log.i(TAG, "Hardware NoiseSuppressor enabled=" + mHardwareNsEnabled + " on session: " + sessionId);
                 }
             } else {
                 Log.w(TAG, "Hardware NoiseSuppressor not available");
@@ -161,7 +175,8 @@ public class AudioInput implements Runnable {
                 mAgc = AutomaticGainControl.create(sessionId);
                 if (mAgc != null) {
                     mAgc.setEnabled(true);
-                    Log.i(TAG, "Hardware AutomaticGainControl enabled on session: " + sessionId);
+                    mHardwareAgcEnabled = mAgc.getEnabled();
+                    Log.i(TAG, "Hardware AutomaticGainControl enabled=" + mHardwareAgcEnabled + " on session: " + sessionId);
                 }
             } else {
                 Log.w(TAG, "Hardware AutomaticGainControl not available");
@@ -171,29 +186,51 @@ public class AudioInput implements Runnable {
         }
     }
 
+    public boolean isHardwareNsEnabled() {
+        return mHardwareNsEnabled;
+    }
+
+    public boolean isHardwareAgcEnabled() {
+        return mHardwareAgcEnabled;
+    }
+
+    /**
+     * @return true when both hardware NoiseSuppressor and AutomaticGainControl are active.
+     */
+    public boolean isHardwarePreprocessingActive() {
+        return mHardwareNsEnabled && mHardwareAgcEnabled;
+    }
+
+    public long getReadErrorCount() {
+        return mReadErrorCount.get();
+    }
+
     /**
      * Starts the recording thread.
      * Not thread-safe.
      */
     public void startRecording() {
         mRecording = true;
-        mRecordThread = new Thread(this);
+        mRecordThread = new Thread(this, "HumlaAudioInput");
         mRecordThread.start();
     }
 
     /**
-     * Stops the record loop after the current iteration, joining it.
+     * Stops the record loop after the current iteration, joining it with a bounded timeout.
      * Not thread-safe.
      */
     public void stopRecording() {
-        if(!mRecording) return;
+        if (!mRecording && mRecordThread == null) return;
         mRecording = false;
-        try {
-            mRecordThread.interrupt();
-            mRecordThread.join();
+        Thread thread = mRecordThread;
+        if (thread != null) {
+            thread.interrupt();
+            try {
+                thread.join(STOP_JOIN_TIMEOUT_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
             mRecordThread = null;
-        } catch (InterruptedException e) {
-            e.printStackTrace();
         }
     }
 
@@ -204,7 +241,7 @@ public class AudioInput implements Runnable {
      */
     public void shutdown() {
         stopRecording();
-        if(mAudioRecord != null) {
+        if (mAudioRecord != null) {
             if (aec != null) {
                 aec.release();
                 aec = null;
@@ -261,7 +298,35 @@ public class AudioInput implements Runnable {
         }
     }
 
-
+    /**
+     * Discards stale PCM buffered in AudioRecord while the record thread was parked in warm-standby.
+     * MUST be called only from the record thread itself.
+     */
+    public void flushStaleCaptureBuffer() {
+        AudioRecord record = mAudioRecord;
+        if (record == null || !mRecording
+                || record.getState() != AudioRecord.STATE_INITIALIZED
+                || record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+            return;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                int drained = 0;
+                while (drained < MAX_STALE_DRAIN_FRAMES && mRecording) {
+                    int n = record.read(mDrainScratch, 0, mDrainScratch.length, AudioRecord.READ_NON_BLOCKING);
+                    if (n <= 0) {
+                        break;
+                    }
+                    drained++;
+                }
+            } else {
+                record.stop();
+                record.startRecording();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to flush stale AudioRecord buffer", e);
+        }
+    }
 
     /**
      * @return the sample rate used by the AudioRecord instance.
@@ -285,22 +350,33 @@ public class AudioInput implements Runnable {
 
         mAudioRecord.startRecording();
 
-        if(mAudioRecord.getState() != AudioRecord.STATE_INITIALIZED)
+        if (mAudioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
             return;
+        }
 
         final short[] mAudioBuffer = new short[mFrameSize];
-        // We loop when the 'recording' instance var is true instead of checking audio record state because we want to always cleanly shutdown.
-        while(mRecording) {
+        // Loop while mRecording is true so we always cleanly shut down.
+        while (mRecording) {
             int shortsRead = mAudioRecord.read(mAudioBuffer, 0, mFrameSize);
-            if(shortsRead > 0) {
-                mListener.onAudioInputReceived(mAudioBuffer, mFrameSize);
+            if (shortsRead > 0) {
+                mListener.onAudioInputReceived(mAudioBuffer, shortsRead);
             } else if (mRecording) {
+                mReadErrorCount.incrementAndGet();
                 Log.e(TAG, "Error fetching audio! AudioRecord error " + shortsRead);
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException e) {
+                    break;
+                }
             }
         }
 
         if (mAudioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
-            mAudioRecord.stop();
+            try {
+                mAudioRecord.stop();
+            } catch (IllegalStateException e) {
+                Log.w(TAG, "AudioRecord stop failed", e);
+            }
         }
 
         Log.i(TAG, "stopped");

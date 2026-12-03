@@ -162,6 +162,9 @@ public final class Channel implements IChannel, Comparable<Channel> {
     }
 
     public void addLink(Channel channel) {
+        if (channel == null) {
+            return;
+        }
         for (int i = 0; i < mLinks.size(); i++) {
             Channel sc = mLinks.get(i);
             if (channel.compareTo(sc) <= 0) {
@@ -173,6 +176,9 @@ public final class Channel implements IChannel, Comparable<Channel> {
     }
 
     public void removeLink(Channel channel) {
+        if (channel == null) {
+            return;
+        }
         mLinks.remove(channel);
     }
 
@@ -221,8 +227,11 @@ public final class Channel implements IChannel, Comparable<Channel> {
 
     @Override
     public int compareTo(Channel another) {
-        if(mPosition != another.getPosition())
-            return ((Integer)mPosition).compareTo(another.getPosition());
-        return mName.compareTo(another.getName());
+        if (mPosition != another.getPosition()) {
+            return Integer.compare(mPosition, another.getPosition());
+        }
+        String nameA = mName != null ? mName : "";
+        String nameB = another.getName() != null ? another.getName() : "";
+        return nameA.compareTo(nameB);
     }
 }

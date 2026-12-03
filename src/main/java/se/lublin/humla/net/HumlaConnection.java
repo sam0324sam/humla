@@ -50,10 +50,16 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import se.lublin.humla.exception.NotConnectedException;
 import se.lublin.humla.exception.NotSynchronizedException;
+import se.lublin.humla.model.HumlaCoreMetrics;
+import se.lublin.humla.model.Server;
 import se.lublin.humla.protobuf.Mumble;
+import se.lublin.humla.protocol.AudioHandler;
 import se.lublin.humla.protocol.HumlaTCPMessageListener;
 import se.lublin.humla.protocol.HumlaUDPMessageListener;
 import se.lublin.humla.util.HumlaException;
@@ -66,6 +72,12 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
     public static final int PING_INTERVAL_WIFI_SECONDS = 45;
     public static final int PING_INTERVAL_CELLULAR_SECONDS = 25;
     public static final int PING_INTERVAL_SECONDS = PING_INTERVAL_CELLULAR_SECONDS;
+    private static final int MAX_MISSED_TCP_PINGS = 2;
+    private static final int MAX_MISSED_UDP_PINGS = 2;
+    private static final int UDP_RECOVERY_PING_THRESHOLD = 3;
+    private static final long NETWORK_PROBE_TIMEOUT_MS = 3_000L;
+    private static final HumlaUDPMessageType[] UDP_MESSAGE_TYPES = HumlaUDPMessageType.values();
+
     private volatile int mPingIntervalSeconds = PING_INTERVAL_CELLULAR_SECONDS;
 
     /**
@@ -75,11 +87,12 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
     public static final Set<HumlaTCPMessageType> UNLOGGED_MESSAGES;
 
     static {
-        UNLOGGED_MESSAGES = new HashSet<HumlaTCPMessageType>();
+        UNLOGGED_MESSAGES = new HashSet<>();
         UNLOGGED_MESSAGES.add(HumlaTCPMessageType.UDPTunnel);
         UNLOGGED_MESSAGES.add(HumlaTCPMessageType.Ping);
     }
-    private HumlaConnectionListener mListener;
+
+    private volatile HumlaConnectionListener mListener;
 
     // Tor connection details
     public static final String TOR_HOST = "localhost";
@@ -94,47 +107,64 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
 
     // Threading
     private ScheduledExecutorService mPingExecutorService;
-    private Handler mMainHandler;
+    private final Handler mMainHandler;
 
     // Networking and protocols
-    private HumlaTCP mTCP;
-    private HumlaUDP mUDP;
+    private volatile HumlaTCP mTCP;
+    private volatile HumlaUDP mUDP;
     private ScheduledFuture<?> mPingTask;
-    private boolean mUsingUDP = true;
-    private boolean mForceTCP;
-    private boolean mUseTor;
-    private boolean mConnected;
-    private boolean mSynchronized;
-    private HumlaException mError;
-    private boolean mExceptionHandled = false;
-    private long mStartTimestamp; // Time that the connection was initiated in nanoseconds
+    private ScheduledFuture<?> mProbeTask;
+    private volatile boolean mUsingUDP = true;
+    private volatile boolean mForceTCP;
+    private volatile boolean mUseTor;
+    private volatile boolean mConnected;
+    private volatile boolean mSynchronized;
+    private volatile HumlaException mError;
+    private final AtomicBoolean mExceptionHandled = new AtomicBoolean(false);
+    private volatile long mStartTimestamp; // Time that the connection was initiated in nanoseconds
     private final CryptState mCryptState = new CryptState();
 
-    // Latency
+    // Ping watchdog & sliding-window UDP liveness
+    private volatile boolean mAwaitingTcpPong = false;
+    private final AtomicInteger mConsecutiveMissedTcpPings = new AtomicInteger(0);
+    private volatile boolean mAwaitingUdpPong = false;
+    private final AtomicInteger mConsecutiveMissedUdpPings = new AtomicInteger(0);
+    private final AtomicInteger mConsecutiveGoodUdpPings = new AtomicInteger(0);
+    private final AtomicLong mLastPongToken = new AtomicLong(0);
+
+    // Core metrics (hot-path lock-free counters / EMA)
     private volatile long mLastUDPPing;
     private volatile long mLastTCPPing;
+    private final AtomicLong mTcpRttAvgUs = new AtomicLong(0);
+    private final AtomicLong mTcpRttVarUs = new AtomicLong(0);
+    private final AtomicLong mUdpRttAvgUs = new AtomicLong(0);
+    private final AtomicLong mUdpRttVarUs = new AtomicLong(0);
+    private final AtomicInteger mTcpPingCount = new AtomicInteger(0);
+    private final AtomicInteger mUdpPingCount = new AtomicInteger(0);
+    private final AtomicLong mUdpFallbackCount = new AtomicLong(0);
+    private final AtomicLong mPingTimeoutCount = new AtomicLong(0);
 
     // Server
-    private String mHost;
-    private int mPort;
-    private int mServerVersion;
-    private String mServerRelease;
-    private String mServerOSName;
-    private String mServerOSVersion;
-    private int mMaxBandwidth;
-    private HumlaUDPMessageType mCodec;
+    private volatile String mHost;
+    private volatile int mPort;
+    private volatile int mServerVersion;
+    private volatile String mServerRelease;
+    private volatile String mServerOSName;
+    private volatile String mServerOSVersion;
+    private volatile int mMaxBandwidth;
+    private volatile HumlaUDPMessageType mCodec;
 
     // Session
-    private int mSession;
+    private volatile int mSession;
 
     // Message handlers
-    private ConcurrentLinkedQueue<HumlaTCPMessageListener> mTCPHandlers = new ConcurrentLinkedQueue<HumlaTCPMessageListener>();
-    private ConcurrentLinkedQueue<HumlaUDPMessageListener> mUDPHandlers = new ConcurrentLinkedQueue<HumlaUDPMessageListener>();
+    private final ConcurrentLinkedQueue<HumlaTCPMessageListener> mTCPHandlers = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<HumlaUDPMessageListener> mUDPHandlers = new ConcurrentLinkedQueue<>();
 
     /**
      * Handles packets received that are critical to the connection state.
      */
-    private HumlaTCPMessageListener mConnectionMessageHandler = new HumlaTCPMessageListener.Stub() {
+    private final HumlaTCPMessageListener mConnectionMessageHandler = new HumlaTCPMessageListener.Stub() {
 
         @Override
         public void messageServerSync(Mumble.ServerSync msg) {
@@ -147,9 +177,11 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
             synchronized (HumlaConnection.this) {
                 try {
                     int interval = mPingIntervalSeconds;
-                    mPingTask = mPingExecutorService.scheduleAtFixedRate(mPingRunnable, 0, interval, TimeUnit.SECONDS);
-                    Log.i(TAG, "Started keepalive ping scheduler (interval=" + interval + "s)");
-                } catch(RejectedExecutionException e) {
+                    if (mPingExecutorService != null && !mPingExecutorService.isShutdown()) {
+                        mPingTask = mPingExecutorService.scheduleWithFixedDelay(mPingRunnable, 0, interval, TimeUnit.SECONDS);
+                        Log.i(TAG, "Started keepalive ping scheduler (interval=" + interval + "s)");
+                    }
+                } catch (RejectedExecutionException e) {
                     Log.w(TAG, "failed to start ping thread, in \"shutdown\"? ", e);
                 }
             }
@@ -161,22 +193,23 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
             mMainHandler.post(new Runnable() {
                 @Override
                 public void run() {
-                    if (mListener != null) {
-                        mListener.onConnectionSynchronized();
+                    HumlaConnectionListener listener = mListener;
+                    if (listener != null) {
+                        listener.onConnectionSynchronized();
                     }
                 }
             });
-
         }
 
         @Override
         public void messageCodecVersion(Mumble.CodecVersion msg) {
-            if(msg.hasOpus() && msg.getOpus())
+            if (msg.hasOpus() && msg.getOpus()) {
                 mCodec = HumlaUDPMessageType.UDPVoiceOpus;
-            else if(msg.hasBeta() && !msg.getPreferAlpha())
+            } else if (msg.hasBeta() && !msg.getPreferAlpha()) {
                 mCodec = HumlaUDPMessageType.UDPVoiceCELTBeta;
-            else
+            } else {
                 mCodec = HumlaUDPMessageType.UDPVoiceCELTAlpha;
+            }
         }
 
         @Override
@@ -187,7 +220,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
 
         @Override
         public void messageUserRemove(final Mumble.UserRemove msg) {
-            if(msg.getSession() == mSession) {
+            if (msg.getSession() == mSession) {
                 mConnected = false;
                 handleFatalException(new HumlaException(msg));
             }
@@ -196,24 +229,24 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
         @Override
         public void messageCryptSetup(Mumble.CryptSetup msg) {
             try {
-                if(msg.hasKey() && msg.hasClientNonce() && msg.hasServerNonce()) {
+                if (msg.hasKey() && msg.hasClientNonce() && msg.hasServerNonce()) {
                     ByteString key = msg.getKey();
                     ByteString clientNonce = msg.getClientNonce();
                     ByteString serverNonce = msg.getServerNonce();
 
-                    if(key.size() == CryptState.AES_BLOCK_SIZE &&
+                    if (key.size() == CryptState.AES_BLOCK_SIZE &&
                             clientNonce.size() == CryptState.AES_BLOCK_SIZE &&
-                            serverNonce.size() == CryptState.AES_BLOCK_SIZE)
+                            serverNonce.size() == CryptState.AES_BLOCK_SIZE) {
                         mCryptState.setKeys(key.toByteArray(), clientNonce.toByteArray(), serverNonce.toByteArray());
-                } else if(msg.hasServerNonce()) {
+                    }
+                } else if (msg.hasServerNonce()) {
                     ByteString serverNonce = msg.getServerNonce();
-                    if(serverNonce.size() == CryptState.AES_BLOCK_SIZE) {
-                        mCryptState.mUiResync++;
-                        mCryptState.mDecryptIV = serverNonce.toByteArray();
+                    if (serverNonce.size() == CryptState.AES_BLOCK_SIZE) {
+                        mCryptState.setDecryptIV(serverNonce.toByteArray());
                     }
                 } else {
                     Mumble.CryptSetup.Builder csb = Mumble.CryptSetup.newBuilder();
-                    csb.setClientNonce(ByteString.copyFrom(mCryptState.mEncryptIV));
+                    csb.setClientNonce(ByteString.copyFrom(mCryptState.getEncryptIV()));
                     sendTCPMessage(csb.build(), HumlaTCPMessageType.CryptSetup);
                 }
             } catch (InvalidKeyException e) {
@@ -232,38 +265,48 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
 
         @Override
         public void messagePing(Mumble.Ping msg) {
-            mCryptState.mUiRemoteGood = msg.getGood();
-            mCryptState.mUiRemoteLate = msg.getLate();
-            mCryptState.mUiRemoteLost = msg.getLost();
-            mCryptState.mUiRemoteResync = msg.getResync();
+            mAwaitingTcpPong = false;
+            mConsecutiveMissedTcpPings.set(0);
+            mLastPongToken.incrementAndGet();
+
+            mCryptState.setRemoteStats(msg.getGood(), msg.getLate(), msg.getLost(), msg.getResync());
 
             // In microseconds
             long elapsed = getElapsed();
-            mLastTCPPing = elapsed-msg.getTimestamp();
+            long rttUs = Math.max(0L, elapsed - msg.getTimestamp());
+            mLastTCPPing = rttUs;
+            mTcpPingCount.incrementAndGet();
+            updateRttEma(mTcpRttAvgUs, mTcpRttVarUs, rttUs);
 
-            if(((mCryptState.mUiRemoteGood == 0) || (mCryptState.mUiGood == 0)) && mUsingUDP && elapsed > 20000000) {
+            // Initial uplink/downlink UDP connectivity check
+            if (!shouldForceTCP() && mUsingUDP && elapsed > 20_000_000L
+                    && (mCryptState.getRemoteGood() == 0 || mCryptState.getGood() == 0)) {
                 mUsingUDP = false;
-                if(!shouldForceTCP() && mListener != null) {
-                    if((mCryptState.mUiRemoteGood == 0) && (mCryptState.mUiGood == 0))
-                        mListener.onConnectionWarning("UDP packets cannot be sent to or received from the server. Switching to TCP mode.");
-                    else if(mCryptState.mUiRemoteGood == 0)
-                        mListener.onConnectionWarning("UDP packets cannot be sent to the server. Switching to TCP mode.");
-                    else
-                        mListener.onConnectionWarning("UDP packets cannot be received from the server. Switching to TCP mode.");
+                mUdpFallbackCount.incrementAndGet();
+                enableForceTCP();
+                HumlaConnectionListener listener = mListener;
+                if (listener != null) {
+                    if (mCryptState.getRemoteGood() == 0 && mCryptState.getGood() == 0) {
+                        listener.onConnectionWarning("UDP packets cannot be sent to or received from the server. Switching to TCP mode.");
+                    } else if (mCryptState.getRemoteGood() == 0) {
+                        listener.onConnectionWarning("UDP packets cannot be sent to the server. Switching to TCP mode.");
+                    } else {
+                        listener.onConnectionWarning("UDP packets cannot be received from the server. Switching to TCP mode.");
+                    }
                 }
-            } else if (!mUsingUDP && (mCryptState.mUiRemoteGood > 3) && (mCryptState.mUiGood > 3)) {
-                mUsingUDP = true;
-                if (!shouldForceTCP() && mListener != null)
-                    mListener.onConnectionWarning("UDP packets can be sent to and received from the server. Switching back to UDP mode.");
             }
         }
     };
 
-    private HumlaUDPMessageListener mUDPPingListener = new HumlaUDPMessageListener.Stub() {
+    private final HumlaUDPMessageListener mUDPPingListener = new HumlaUDPMessageListener.Stub() {
 
         @Override
         public void messageUDPPing(byte[] data) {
             if (data == null || data.length < 9) return;
+            mAwaitingUdpPong = false;
+            mConsecutiveMissedUdpPings.set(0);
+            int goodStreak = mConsecutiveGoodUdpPings.incrementAndGet();
+
             long timestamp = ((long) (data[1] & 0xFF) << 56)
                     | ((long) (data[2] & 0xFF) << 48)
                     | ((long) (data[3] & 0xFF) << 40)
@@ -273,46 +316,173 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
                     | ((long) (data[7] & 0xFF) << 8)
                     | ((long) (data[8] & 0xFF));
             long now = getElapsed();
-            mLastUDPPing = now - timestamp;
+            long rttUs = Math.max(0L, now - timestamp);
+            mLastUDPPing = rttUs;
+            mUdpPingCount.incrementAndGet();
+            updateRttEma(mUdpRttAvgUs, mUdpRttVarUs, rttUs);
+
+            // Recover back to UDP once we observe consecutive healthy UDP ping round-trips
+            if (!mUsingUDP && !shouldForceTCP() && mUDP != null && mUDP.isRunning()
+                    && goodStreak >= UDP_RECOVERY_PING_THRESHOLD && mCryptState.getRemoteGood() > 0) {
+                mUsingUDP = true;
+                notifyWarningOnMain("UDP packets can be sent to and received from the server. Switching back to UDP mode.");
+            }
         }
     };
 
-    private Runnable mPingRunnable = new Runnable() {
+    private final Runnable mPingRunnable = new Runnable() {
         @Override
         public void run() {
+            if (!mConnected || !mSynchronized) {
+                return;
+            }
+
+            // TCP Ping Watchdog: detect half-open/zombie TCP sockets across Wi-Fi/4G handoffs
+            if (mAwaitingTcpPong) {
+                int missed = mConsecutiveMissedTcpPings.incrementAndGet();
+                Log.w(TAG, "TCP ping watchdog: missed pong count=" + missed);
+                if (missed >= MAX_MISSED_TCP_PINGS) {
+                    mPingTimeoutCount.incrementAndGet();
+                    handleFatalException(new HumlaException(
+                            "Server ping timeout (" + missed + " missed pings)",
+                            HumlaException.HumlaDisconnectReason.PING_TIMEOUT));
+                    return;
+                }
+            }
 
             // In microseconds
             long t = getElapsed();
 
+            // Sliding-window UDP liveness check: fallback to TCP if mid-session UDP becomes unreachable
             if (!shouldForceTCP()) {
-                ByteBuffer buffer = ByteBuffer.allocate(16);
-                buffer.put((byte) ((HumlaUDPMessageType.UDPPing.ordinal() << 5) & 0xFF));
-                buffer.putLong(t);
-
-                sendUDPMessage(buffer.array(), 16, true);
-//                Log.v(TAG, "OUT: UDP Ping");
+                if (mAwaitingUdpPong) {
+                    int missedUdp = mConsecutiveMissedUdpPings.incrementAndGet();
+                    mConsecutiveGoodUdpPings.set(0);
+                    if (mUsingUDP && missedUdp >= MAX_MISSED_UDP_PINGS) {
+                        mUsingUDP = false;
+                        mUdpFallbackCount.incrementAndGet();
+                        enableForceTCP();
+                        Log.w(TAG, "UDP ping timeout (" + missedUdp + " missed); falling back to TCP tunnel");
+                        notifyWarningOnMain("UDP link lost. Switching to TCP mode.");
+                    }
+                }
+                HumlaUDP udp = mUDP;
+                if (udp != null && udp.isRunning()) {
+                    mAwaitingUdpPong = true;
+                    sendUdpPingPacket(t);
+                }
             }
 
-            Mumble.Ping.Builder pb = Mumble.Ping.newBuilder();
-            pb.setTimestamp(t);
-            pb.setGood(mCryptState.mUiGood);
-            pb.setLate(mCryptState.mUiLate);
-            pb.setLost(mCryptState.mUiLost);
-            pb.setResync(mCryptState.mUiResync);
-            // TODO accumulate stats and send with ping
-            sendTCPMessage(pb.build(), HumlaTCPMessageType.Ping);
+            mAwaitingTcpPong = true;
+            sendTcpPingPacket(t);
         }
     };
+
+    private static void updateRttEma(AtomicLong avgUs, AtomicLong varUs, long sampleUs) {
+        long prevAvg = avgUs.get();
+        if (prevAvg == 0L) {
+            avgUs.lazySet(sampleUs);
+            varUs.lazySet(0L);
+            return;
+        }
+        long nextAvg = (prevAvg * 7L + sampleUs) / 8L;
+        long diff = Math.abs(sampleUs - prevAvg);
+        long prevVar = varUs.get();
+        long nextVar = (prevVar * 7L + diff) / 8L;
+        avgUs.lazySet(nextAvg);
+        varUs.lazySet(nextVar);
+    }
+
+    private void sendUdpPingPacket(long timestampUs) {
+        ByteBuffer buffer = ByteBuffer.allocate(16);
+        buffer.put((byte) ((HumlaUDPMessageType.UDPPing.ordinal() << 5) & 0xFF));
+        buffer.putLong(timestampUs);
+        sendUDPMessage(buffer.array(), 16, true);
+    }
+
+    private void sendTcpPingPacket(long timestampUs) {
+        Mumble.Ping.Builder pb = Mumble.Ping.newBuilder();
+        pb.setTimestamp(timestampUs);
+        pb.setGood((int) mCryptState.getGood());
+        pb.setLate((int) mCryptState.getLate());
+        pb.setLost((int) mCryptState.getLost());
+        pb.setResync((int) mCryptState.getResync());
+        pb.setUdpPackets(mUdpPingCount.get());
+        pb.setTcpPackets(mTcpPingCount.get());
+        pb.setUdpPingAvg(mUdpRttAvgUs.get() / 1000.0f);
+        pb.setUdpPingVar(mUdpRttVarUs.get() / 1000.0f);
+        pb.setTcpPingAvg(mTcpRttAvgUs.get() / 1000.0f);
+        pb.setTcpPingVar(mTcpRttVarUs.get() / 1000.0f);
+        sendTCPMessage(pb.build(), HumlaTCPMessageType.Ping);
+    }
+
+    private void notifyWarningOnMain(final String warning) {
+        mMainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                HumlaConnectionListener listener = mListener;
+                if (listener != null) {
+                    listener.onConnectionWarning(warning);
+                }
+            }
+        });
+    }
+
+    /**
+     * Triggers an immediate TCP/UDP ping probe (e.g. when the OS switches active networks).
+     * If no TCP pong arrives within 3 seconds, tears down the connection with NETWORK_LOST
+     * so HumlaService can immediately reconnect instead of stalling on a half-open socket.
+     */
+    public synchronized void triggerNetworkProbe() {
+        if (!mConnected || !mSynchronized || mPingExecutorService == null || mPingExecutorService.isShutdown()) {
+            return;
+        }
+        final long baselineToken = mLastPongToken.get();
+        final long nowUs = getElapsed();
+        Log.i(TAG, "Triggering rapid network switch ping probe (timeout=" + NETWORK_PROBE_TIMEOUT_MS + "ms)");
+
+        if (mProbeTask != null) {
+            mProbeTask.cancel(false);
+        }
+
+        try {
+            mPingExecutorService.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (!mConnected || !mSynchronized) {
+                        return;
+                    }
+                    if (!shouldForceTCP()) {
+                        HumlaUDP udp = mUDP;
+                        if (udp != null && udp.isRunning()) {
+                            sendUdpPingPacket(nowUs);
+                        }
+                    }
+                    sendTcpPingPacket(nowUs);
+                }
+            });
+            mProbeTask = mPingExecutorService.schedule(new Runnable() {
+                @Override
+                public void run() {
+                    if (mConnected && mSynchronized && mLastPongToken.get() == baselineToken) {
+                        Log.w(TAG, "Rapid network switch ping probe timed out; forcing reconnect.");
+                        mPingTimeoutCount.incrementAndGet();
+                        handleFatalException(new HumlaException(
+                                "Network switch ping probe timed out",
+                                HumlaException.HumlaDisconnectReason.NETWORK_LOST));
+                    }
+                }
+            }, NETWORK_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            Log.w(TAG, "Failed scheduling network probe", e);
+        }
+    }
 
     /**
      * Calculates the bandwidth required to send audio with the given parameters.
      * Includes packet overhead.
-     * @param bitrate The bitrate in bps.
-     * @param framesPerPacket The number of frames per audio packet.
-     * @return The bandwidth in bps used by the given configuration.
      */
     public static int calculateAudioBandwidth(int bitrate, int framesPerPacket) {
-        // FIXME: assumes worst-case using TCP
         int overhead = 20 + 8 + 4 + 1 + 2 + 12 + framesPerPacket;
         overhead *= (800 / framesPerPacket);
         return overhead + bitrate;
@@ -329,44 +499,73 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
     }
 
     public void connect(String host, int port) throws HumlaException {
+        prepareConnect(host, port);
+        HumlaSSLSocketFactory socketFactory = createSocketFactory();
+
+        try {
+            HumlaTCP tcp = new HumlaTCP(socketFactory);
+            tcp.setSoTimeoutMs(computeTcpSoTimeoutMs(mPingIntervalSeconds));
+            tcp.setTCPConnectionListener(this);
+            mTCP = tcp;
+            tcp.connect(host, port, mUseTor);
+        } catch (ConnectException e) {
+            throw new HumlaException(e, HumlaException.HumlaDisconnectReason.CONNECTION_ERROR);
+        }
+    }
+
+    /**
+     * Connects to the provided {@link Server}, resolving any DNS SRV record on the background TCP thread.
+     */
+    public void connect(Server server) throws HumlaException {
+        prepareConnect(server.getHost(), server.getPort());
+        HumlaSSLSocketFactory socketFactory = createSocketFactory();
+
+        try {
+            HumlaTCP tcp = new HumlaTCP(socketFactory);
+            tcp.setSoTimeoutMs(computeTcpSoTimeoutMs(mPingIntervalSeconds));
+            tcp.setTCPConnectionListener(this);
+            mTCP = tcp;
+            tcp.connect(server, mUseTor);
+        } catch (ConnectException e) {
+            throw new HumlaException(e, HumlaException.HumlaDisconnectReason.CONNECTION_ERROR);
+        }
+    }
+
+    private void prepareConnect(String host, int port) {
         mHost = host;
         mPort = port;
         mConnected = false;
         mSynchronized = false;
         mError = null;
-        mExceptionHandled = false;
+        mExceptionHandled.set(false);
         mUsingUDP = !shouldForceTCP();
+        mAwaitingTcpPong = false;
+        mConsecutiveMissedTcpPings.set(0);
+        mAwaitingUdpPong = false;
+        mConsecutiveMissedUdpPings.set(0);
+        mConsecutiveGoodUdpPings.set(0);
         mStartTimestamp = System.nanoTime();
-
         mPingExecutorService = Executors.newSingleThreadScheduledExecutor();
+    }
 
-        HumlaSSLSocketFactory socketFactory = createSocketFactory();
-
-        try {
-            mTCP = new HumlaTCP(socketFactory);
-            mTCP.setTCPConnectionListener(this);
-            mTCP.connect(host, port, mUseTor);
-            // UDP thread is formally started after TCP connection.
-        } catch (ConnectException e) {
-            throw new HumlaException(e, HumlaException.HumlaDisconnectReason.CONNECTION_ERROR);
-        }
+    private static int computeTcpSoTimeoutMs(int pingIntervalSeconds) {
+        return pingIntervalSeconds * 2 * 1000 + 10_000;
     }
 
     public boolean isConnected() {
         return mConnected;
     }
 
-    /**
-     * Returns whether or not the service is fully synchronized with the remote server- this happens when we get the ServerSync message.
-     * You shouldn't log any user actions until the connection is synchronized.
-     * @return true or false, depending on whether or not we have received the ServerSync message.
-     */
     public boolean isSynchronized() {
         return mSynchronized;
     }
 
+    public boolean isUsingUDP() {
+        return mUsingUDP && !shouldForceTCP();
+    }
+
     public long getElapsed() {
-        return (System.nanoTime()-mStartTimestamp)/1000;
+        return (System.nanoTime() - mStartTimestamp) / 1000L;
     }
 
     public void addTCPMessageHandlers(HumlaTCPMessageListener... handlers) {
@@ -376,6 +575,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
     public void removeTCPMessageHandler(HumlaTCPMessageListener handler) {
         mTCPHandlers.remove(handler);
     }
+
     public void addUDPMessageHandlers(HumlaUDPMessageListener... handlers) {
         Collections.addAll(mUDPHandlers, handlers);
     }
@@ -384,27 +584,17 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
         mUDPHandlers.remove(handler);
     }
 
-    /**
-     * Set whether to proxy all connections over a local Orbot instance.
-     * This will force TCP tunneling for voice packets.
-     * @param useTor true if Tor should be enabled and TCP forced.
-     */
     public void setUseTor(boolean useTor) {
         mUseTor = useTor;
     }
 
-    /**
-     * Set whether to tunnel all voice packets over TCP, disabling the UDP thread.
-     * @param forceTcp true if voice packets should tunnel over TCP.
-     * @see #setUseTor
-     */
     public void setForceTCP(boolean forceTcp) {
         mForceTCP = forceTcp;
     }
 
     /**
      * Dynamically updates the keepalive ping interval (e.g. 45s on Wi-Fi, 25s on Cellular).
-     * Safely reschedules the active ping timer if already synchronized.
+     * Safely reschedules the active ping timer and updates TCP SO_TIMEOUT if already connected.
      */
     public synchronized void setPingIntervalSeconds(int seconds) {
         int clamped = Math.max(10, Math.min(60, seconds));
@@ -412,24 +602,23 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
             return;
         }
         mPingIntervalSeconds = clamped;
+        HumlaTCP tcp = mTCP;
+        if (tcp != null) {
+            tcp.setSoTimeoutMs(computeTcpSoTimeoutMs(clamped));
+        }
         Log.i(TAG, "Updated keepalive ping interval to " + clamped + "s");
         if (mSynchronized && mPingExecutorService != null && !mPingExecutorService.isShutdown()) {
             if (mPingTask != null) {
                 mPingTask.cancel(false);
             }
             try {
-                mPingTask = mPingExecutorService.scheduleAtFixedRate(mPingRunnable, clamped, clamped, TimeUnit.SECONDS);
+                mPingTask = mPingExecutorService.scheduleWithFixedDelay(mPingRunnable, clamped, clamped, TimeUnit.SECONDS);
             } catch (RejectedExecutionException e) {
                 Log.w(TAG, "Failed to reschedule ping task", e);
             }
         }
     }
 
-    /**
-     * Sets the PKCS12 certificate data and password to use when authenticating.
-     * @param certificate A PKCS12-formatted certificate.
-     * @param password An optional password used to encrypt the certificate.
-     */
     public void setKeys(byte[] certificate, String password) {
         mCertificate = certificate;
         mCertificatePassword = password;
@@ -442,67 +631,86 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
     }
 
     public int getServerVersion() throws NotSynchronizedException {
-        if (!isSynchronized())
-            throw new NotSynchronizedException();
+        if (!isSynchronized()) throw new NotSynchronizedException();
         return mServerVersion;
     }
 
     public String getServerRelease() throws NotSynchronizedException {
-        if (!isSynchronized())
-            throw new NotSynchronizedException();
+        if (!isSynchronized()) throw new NotSynchronizedException();
         return mServerRelease;
     }
 
     public String getServerOSName() throws NotSynchronizedException {
-        if (!isSynchronized())
-            throw new NotSynchronizedException();
+        if (!isSynchronized()) throw new NotSynchronizedException();
         return mServerOSName;
     }
 
     public String getServerOSVersion() throws NotSynchronizedException {
-        if (!isSynchronized())
-            throw new NotSynchronizedException();
+        if (!isSynchronized()) throw new NotSynchronizedException();
         return mServerOSVersion;
     }
 
     public long getTCPLatency() throws NotConnectedException {
-        if (!isConnected())
-            throw new NotConnectedException();
+        if (!isConnected()) throw new NotConnectedException();
         return mLastTCPPing;
     }
 
     public long getUDPLatency() throws NotConnectedException {
-        if (!isConnected())
-            throw new NotConnectedException();
+        if (!isConnected()) throw new NotConnectedException();
         return mLastUDPPing;
     }
 
     public int getSession() throws NotSynchronizedException {
-        if (!isSynchronized())
-            throw new NotSynchronizedException("Session is set during synchronization");
+        if (!isSynchronized()) throw new NotSynchronizedException("Session is set during synchronization");
         return mSession;
     }
 
-    /**
-     * Returns the server-reported maximum input bandwidth, or -1 if not set.
-     * @return the input bandwidth in bps, or -1 if not set.
-     */
     public int getMaxBandwidth() throws NotSynchronizedException {
-        if (!isSynchronized())
-            throw new NotSynchronizedException();
+        if (!isSynchronized()) throw new NotSynchronizedException();
         return mMaxBandwidth;
     }
 
     public HumlaUDPMessageType getCodec() throws NotSynchronizedException {
-        if (!isSynchronized())
-            throw new NotSynchronizedException();
+        if (!isSynchronized()) throw new NotSynchronizedException();
         return mCodec;
     }
 
     /**
-     * Return whether or not voice packets should be tunneled over TCP.
-     * @return true if TCP is manually forced or Tor has been disabled.
+     * Constructs an immutable snapshot of core network, cryptographic, and audio metrics.
      */
+    public HumlaCoreMetrics getCoreMetricsSnapshot(AudioHandler audioHandler) {
+        long audioInputReadErrors = audioHandler != null ? audioHandler.getAudioInputReadErrors() : 0L;
+        long audioTrackUnderrunCount = audioHandler != null ? audioHandler.getAudioTrackUnderrunCount() : 0L;
+        long audioTrackWriteErrors = audioHandler != null ? audioHandler.getAudioTrackWriteErrors() : 0L;
+        long opusEncodeAvgUs = audioHandler != null ? audioHandler.getOpusEncodeAvgUs() : 0L;
+        long opusDecodeAvgUs = audioHandler != null ? audioHandler.getOpusDecodeAvgUs() : 0L;
+        long jitterMissingFrames = audioHandler != null ? audioHandler.getJitterMissingFrames() : 0L;
+
+        return new HumlaCoreMetrics(
+                mLastTCPPing,
+                mTcpRttAvgUs.get(),
+                mLastUDPPing,
+                mUdpRttAvgUs.get(),
+                isUsingUDP(),
+                mUdpFallbackCount.get(),
+                mPingTimeoutCount.get(),
+                mCryptState.getGood(),
+                mCryptState.getLate(),
+                mCryptState.getLost(),
+                mCryptState.getResync(),
+                mCryptState.getRxDecryptErrors(),
+                mCryptState.getRemoteGood(),
+                mCryptState.getRemoteLate(),
+                mCryptState.getRemoteLost(),
+                audioInputReadErrors,
+                audioTrackUnderrunCount,
+                audioTrackWriteErrors,
+                opusEncodeAvgUs,
+                opusDecodeAvgUs,
+                jitterMissingFrames
+        );
+    }
+
     public boolean shouldForceTCP() {
         return mForceTCP || mUseTor;
     }
@@ -512,51 +720,70 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
     }
 
     /**
-     * Gracefully shuts down all networking. Blocks until all network threads have stopped.
+     * Gracefully shuts down all networking.
      */
-    public void disconnect() {
+    public synchronized void disconnect() {
         mConnected = false;
         mSynchronized = false;
         mHost = null;
         mPort = 0;
 
-        // Stop running network resources
-        if(mPingTask != null) mPingTask.cancel(true);
-        if(mTCP != null) mTCP.disconnect();
-        if(mUDP != null) mUDP.disconnect();
-        if(mPingExecutorService != null) mPingExecutorService.shutdown();
-
+        if (mProbeTask != null) {
+            mProbeTask.cancel(true);
+            mProbeTask = null;
+        }
+        if (mPingTask != null) {
+            mPingTask.cancel(true);
+            mPingTask = null;
+        }
+        HumlaTCP tcp = mTCP;
         mTCP = null;
+        if (tcp != null) {
+            tcp.disconnect();
+        }
+        HumlaUDP udp = mUDP;
         mUDP = null;
-        mPingTask = null;
+        if (udp != null) {
+            udp.disconnect();
+        }
+        if (mPingExecutorService != null) {
+            mPingExecutorService.shutdownNow();
+            mPingExecutorService = null;
+        }
     }
 
     /**
-     * Handles an exception that would cause termination of the connection.
-     * @param e The exception that caused termination.
+     * Handles an exception that causes termination of the connection.
+     * Safe to invoke from any thread (e.g. ping watchdog, TCP thread, or main thread).
      */
     private void handleFatalException(final HumlaException e) {
-        if(mExceptionHandled) return;
-        mExceptionHandled = true;
-        mError = e;
-
-        e.printStackTrace();
-        if (mListener != null) {
-            mListener.onConnectionDisconnected(e);
+        if (!mExceptionHandled.compareAndSet(false, true)) {
+            return;
         }
+        mError = e;
+        Log.w(TAG, "Fatal connection exception (" + e.getReason() + "): " + e.getMessage(), e);
 
         disconnect();
+
+        final HumlaConnectionListener listener = mListener;
+        if (listener != null) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                listener.onConnectionDisconnected(e);
+            } else {
+                mMainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        listener.onConnectionDisconnected(e);
+                    }
+                });
+            }
+        }
     }
 
-    /**
-     * Attempts to create a socket factory using the HumlaConnection's certificate and trust
-     * store configuration.
-     * @return A socket factory set to authenticate with a certificate and trust store, if set.
-     */
     private HumlaSSLSocketFactory createSocketFactory() throws HumlaException {
         try {
             KeyStore keyStore = null;
-            if(mCertificate != null) {
+            if (mCertificate != null) {
                 keyStore = KeyStore.getInstance("PKCS12", new BouncyCastleProvider());
                 ByteArrayInputStream inputStream = new ByteArrayInputStream(mCertificate);
                 keyStore.load(inputStream, mCertificatePassword != null ?
@@ -565,13 +792,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
 
             return new HumlaSSLSocketFactory(keyStore, mCertificatePassword, mTrustStorePath,
                     mTrustStorePassword, mTrustStoreFormat);
-        } catch (KeyManagementException e) {
-            throw new HumlaException("Could not recover keys from certificate", e,
-                    HumlaException.HumlaDisconnectReason.OTHER_ERROR);
-        } catch (KeyStoreException e) {
-            throw new HumlaException("Could not recover keys from certificate", e,
-                    HumlaException.HumlaDisconnectReason.OTHER_ERROR);
-        } catch (UnrecoverableKeyException e) {
+        } catch (KeyManagementException | KeyStoreException | UnrecoverableKeyException e) {
             throw new HumlaException("Could not recover keys from certificate", e,
                     HumlaException.HumlaDisconnectReason.OTHER_ERROR);
         } catch (IOException e) {
@@ -580,38 +801,19 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
         } catch (CertificateException e) {
             throw new HumlaException("Could not read certificate", e,
                     HumlaException.HumlaDisconnectReason.OTHER_ERROR);
-        } catch (NoSuchAlgorithmException e) {
-                /*
-                 * This will actually NEVER occur.
-                 * We use Spongy Castle to provide the algorithm and provider implementations.
-                 * There's no platform dependency.
-                 */
-            throw new RuntimeException("We use Spongy Castle- what? ", e);
-        } catch (NoSuchProviderException e) {
-                /*
-                 * This will actually NEVER occur.
-                 * We use Spongy Castle to provide the algorithm and provider implementations.
-                 * There's no platform dependency.
-                 */
-            throw new RuntimeException("We use Spongy Castle- what? ", e);
+        } catch (NoSuchAlgorithmException | NoSuchProviderException e) {
+            throw new RuntimeException("SpongyCastle provider initialization failed", e);
         }
     }
 
-    /**
-     * Sends a protobuf message over TCP. Can silently fail.
-     * @param message A built protobuf message.
-     * @param messageType The corresponding protobuf message type.
-     */
     public void sendTCPMessage(Message message, HumlaTCPMessageType messageType) {
-        if(!mConnected || mTCP == null) return;
-        mTCP.sendMessage(message, messageType);
+        HumlaTCP tcp = mTCP;
+        if (!mConnected || tcp == null) return;
+        tcp.sendMessage(message, messageType);
     }
 
     /**
      * Sends a datagram message over UDP. Can silently fail, or be tunneled through TCP unless forced.
-     * @param data Raw data to send over UDP.
-     * @param length Length of the data to send.
-     * @param force Whether to avoid tunneling this data over TCP.
      */
     public void sendUDPMessage(final byte[] data, final int length, final boolean force) {
         if (!mConnected) return;
@@ -620,10 +822,12 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
                     "available data length " + data.length + "!");
         }
         if (mServerVersion == 0x10202) applyLegacyCodecWorkaround(data);
-        if (!force && (shouldForceTCP() || !mUsingUDP) && mTCP != null) {
-            mTCP.sendMessage(data, length, HumlaTCPMessageType.UDPTunnel);
-        } else if (!shouldForceTCP() && mUDP != null) {
-            mUDP.sendMessage(data, length);
+        HumlaTCP tcp = mTCP;
+        HumlaUDP udp = mUDP;
+        if (!force && (shouldForceTCP() || !mUsingUDP || udp == null) && tcp != null) {
+            tcp.sendMessage(data, length, HumlaTCPMessageType.UDPTunnel);
+        } else if (!shouldForceTCP() && udp != null) {
+            udp.sendMessage(data, length);
         }
     }
 
@@ -631,18 +835,14 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
      * Sends a message to the server, asking it to tunnel future voice packets over TCP.
      */
     private void enableForceTCP() {
-        if(!mConnected) return;
+        if (!mConnected) return;
         Mumble.UDPTunnel.Builder utb = Mumble.UDPTunnel.newBuilder();
         utb.setPacket(ByteString.copyFrom(new byte[3]));
         sendTCPMessage(utb.build(), HumlaTCPMessageType.UDPTunnel);
     }
 
-    /**
-     * Sends the given access tokens to the server.
-     * @param tokens A list of new access tokens to send to the server.
-     */
     public void sendAccessTokens(Collection<String> tokens) {
-        if(!mConnected) return;
+        if (!mConnected) return;
         Mumble.Authenticate.Builder ab = Mumble.Authenticate.newBuilder();
         ab.addAllTokens(tokens);
         sendTCPMessage(ab.build(), HumlaTCPMessageType.Authenticate);
@@ -650,43 +850,58 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
 
     @Override
     public void onTCPMessageReceived(HumlaTCPMessageType type, int length, byte[] data) {
-        if(!UNLOGGED_MESSAGES.contains(type))
+        if (!UNLOGGED_MESSAGES.contains(type)) {
             Log.v(TAG, "IN: " + type);
+        }
 
-        if(type == HumlaTCPMessageType.UDPTunnel) {
+        if (type == HumlaTCPMessageType.UDPTunnel) {
             onUDPDataReceived(data);
             return;
         }
 
         try {
             Message message = getProtobufMessage(data, type);
-            for(HumlaTCPMessageListener handler : mTCPHandlers) {
+            for (HumlaTCPMessageListener handler : mTCPHandlers) {
                 broadcastTCPMessage(handler, message, type);
             }
         } catch (InvalidProtocolBufferException e) {
-            e.printStackTrace();
+            Log.w(TAG, "Failed parsing protobuf TCP message of type " + type, e);
         }
     }
 
     @Override
     public void onTCPConnectionEstablished() {
         mConnected = true;
-
-        // Attempt to start UDP thread once connected.
-        if (!shouldForceTCP()) {
-            mUDP = new HumlaUDP(mCryptState, this, mMainHandler);
-            mUDP.connect(mHost, mPort);
+        HumlaTCP tcp = mTCP;
+        if (tcp != null) {
+            mHost = tcp.getHost();
+            mPort = tcp.getPort();
         }
 
-        if (mListener != null) mListener.onConnectionEstablished();
+        // Attempt to start UDP thread once connected.
+        if (!shouldForceTCP() && mHost != null && mPort > 0) {
+            HumlaUDP udp = new HumlaUDP(mCryptState, this, mMainHandler);
+            mUDP = udp;
+            udp.connect(mHost, mPort);
+        }
+
+        HumlaConnectionListener listener = mListener;
+        if (listener != null) {
+            listener.onConnectionEstablished();
+        }
     }
 
     @Override
     public void onTLSHandshakeFailed(X509Certificate[] chain) {
+        HumlaException tlsError = new HumlaException("TLS handshake failed",
+                HumlaException.HumlaDisconnectReason.TLS_HANDSHAKE_FAILED);
+        mExceptionHandled.set(true);
+        mError = tlsError;
         disconnect();
-        if(mListener != null) {
-            mListener.onConnectionHandshakeFailed(chain);
-            mListener.onConnectionDisconnected(null);
+        HumlaConnectionListener listener = mListener;
+        if (listener != null) {
+            listener.onConnectionHandshakeFailed(chain);
+            listener.onConnectionDisconnected(tlsError);
         }
     }
 
@@ -697,60 +912,68 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
 
     @Override
     public void onTCPConnectionDisconnect() {
-        if(mListener != null && !mExceptionHandled) mListener.onConnectionDisconnected(mError);
+        HumlaConnectionListener listener = mListener;
+        if (listener != null && mExceptionHandled.compareAndSet(false, true)) {
+            listener.onConnectionDisconnected(mError);
+        }
         disconnect();
     }
 
     @Override
     public void onUDPDataReceived(byte[] data) {
-        if(mServerVersion == 0x10202) applyLegacyCodecWorkaround(data);
-        int dataType = data[0] >> 5 & 0x7;
-        if(dataType < 0 || dataType > HumlaUDPMessageType.values().length - 1) return; // Discard invalid data types
-        HumlaUDPMessageType udpDataType = HumlaUDPMessageType.values()[dataType];
+        if (data == null || data.length == 0) {
+            return;
+        }
+        if (mServerVersion == 0x10202) applyLegacyCodecWorkaround(data);
+        int dataType = (data[0] >> 5) & 0x7;
+        if (dataType < 0 || dataType >= UDP_MESSAGE_TYPES.length) return; // Discard invalid data types
+        HumlaUDPMessageType udpDataType = UDP_MESSAGE_TYPES[dataType];
 
-        for(HumlaUDPMessageListener handler : mUDPHandlers) {
+        for (HumlaUDPMessageListener handler : mUDPHandlers) {
             broadcastUDPMessage(handler, data, udpDataType);
         }
     }
 
     @Override
     public void onUDPConnectionError(Exception e) {
-        e.printStackTrace();
-        if(mListener != null) mListener.onConnectionWarning("UDP connection thread failed. Falling back to TCP.");
+        Log.w(TAG, "UDP connection failed; switching immediately to TCP tunnel", e);
+        mUsingUDP = false;
+        HumlaUDP oldUdp = mUDP;
+        mUDP = null;
+        if (oldUdp != null) {
+            oldUdp.disconnect();
+        }
+        mUdpFallbackCount.incrementAndGet();
+        HumlaConnectionListener listener = mListener;
+        if (listener != null) {
+            listener.onConnectionWarning("UDP connection thread failed. Falling back to TCP.");
+        }
         enableForceTCP();
-        // TODO recover UDP thread automagically
     }
 
     @Override
     public void resyncCryptState() {
-        if (mTCP != null) {
-            // Send an empty cryptstate message to resync.
+        HumlaTCP tcp = mTCP;
+        if (tcp != null) {
             Mumble.CryptSetup.Builder csb = Mumble.CryptSetup.newBuilder();
-            mTCP.sendMessage(csb.build(), HumlaTCPMessageType.CryptSetup);
+            tcp.sendMessage(csb.build(), HumlaTCPMessageType.CryptSetup);
         }
     }
 
-    /**
-     * Workaround for 1.2.2 servers that report the old types for CELT alpha and beta.
-     * @param data The UDP data to be patched, if we're on a 1.2.2 server.
-     */
     private void applyLegacyCodecWorkaround(byte[] data) {
-        HumlaUDPMessageType dataType = HumlaUDPMessageType.values()[data[0] >> 5 & 0x7];
-        if(dataType == HumlaUDPMessageType.UDPVoiceCELTBeta)
+        int ordinal = (data[0] >> 5) & 0x7;
+        if (ordinal < 0 || ordinal >= UDP_MESSAGE_TYPES.length) {
+            return;
+        }
+        HumlaUDPMessageType dataType = UDP_MESSAGE_TYPES[ordinal];
+        if (dataType == HumlaUDPMessageType.UDPVoiceCELTBeta) {
             dataType = HumlaUDPMessageType.UDPVoiceCELTAlpha;
-        else if(dataType == HumlaUDPMessageType.UDPVoiceCELTAlpha)
+        } else if (dataType == HumlaUDPMessageType.UDPVoiceCELTAlpha) {
             dataType = HumlaUDPMessageType.UDPVoiceCELTBeta;
+        }
         data[0] = (byte) ((dataType.ordinal() << 5) & 0xFF);
     }
 
-    /**
-     * Gets the protobuf message from the passed TCP data.
-     * We isolate this so we can first parse the message and then inform all handlers. Saves processing power.
-     * @param data Raw protobuf TCP data.
-     * @param messageType Type of the message.
-     * @return The parsed protobuf message.
-     * @throws InvalidProtocolBufferException Called if the messageType does not match the data.
-     */
     public static Message getProtobufMessage(byte[] data, HumlaTCPMessageType messageType) throws InvalidProtocolBufferException {
         switch (messageType) {
             case Authenticate:
@@ -803,18 +1026,13 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
                 return Mumble.RequestBlob.parseFrom(data);
             case SuggestConfig:
                 return Mumble.SuggestConfig.parseFrom(data);
+            case VoiceTarget:
+                return Mumble.VoiceTarget.parseFrom(data);
             default:
                 throw new InvalidProtocolBufferException("Unknown TCP data passed.");
         }
     }
 
-
-    /**
-     * Reroutes TCP messages into the various responder methods of the handler.
-     * @param handler Handler.
-     * @param msg Protobuf message.
-     * @param messageType The type of the message.
-     */
     public final void broadcastTCPMessage(HumlaTCPMessageListener handler, Message msg, HumlaTCPMessageType messageType) {
         switch (messageType) {
             case Authenticate:
@@ -870,10 +1088,11 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
                 break;
             case ContextActionModify:
                 Mumble.ContextActionModify actionModify = (Mumble.ContextActionModify) msg;
-                if (actionModify.getOperation() == Mumble.ContextActionModify.Operation.Add)
+                if (actionModify.getOperation() == Mumble.ContextActionModify.Operation.Add) {
                     handler.messageContextActionModify(actionModify);
-                else if (actionModify.getOperation() == Mumble.ContextActionModify.Operation.Remove)
+                } else if (actionModify.getOperation() == Mumble.ContextActionModify.Operation.Remove) {
                     handler.messageRemoveContextAction(actionModify);
+                }
                 break;
             case Version:
                 handler.messageVersion((Mumble.Version) msg);
@@ -902,12 +1121,6 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
         }
     }
 
-    /**
-     * Reroutes UDP messages into the various responder methods of the passed handler.
-     * @param handler Handler to notify.
-     * @param data Raw UDP data of the message.
-     * @param messageType The type of the message.
-     */
     public final void broadcastUDPMessage(HumlaUDPMessageListener handler, byte[] data, HumlaUDPMessageType messageType) {
         switch (messageType) {
             case UDPPing:
@@ -922,44 +1135,15 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
         }
     }
 
-    /**
-     * If the connection to the server was lost due to an error, return the exception.
-     * @return An exception causing disconnect, or null if no error was recorded.
-     */
     public HumlaException getError() {
         return mError;
     }
 
     public interface HumlaConnectionListener {
-        /**
-         * Called when the socket to the remote server has opened.
-         */
-        public void onConnectionEstablished();
-
-        /**
-         * Called when the protocol handshake completes.
-         */
-        public void onConnectionSynchronized();
-
-        /**
-         * Called if the host's certificate failed verification.
-         * Typically you would use this callback to prompt the user to authorize the certificate.
-         * Note that {@link #onConnectionDisconnected(HumlaException)} will still be called.
-         * @param chain The certificate chain which failed verification.
-         */
-        public void onConnectionHandshakeFailed(X509Certificate[] chain);
-
-        /**
-         * Called when the connection was lost. If the connection was terminated due to an error,
-         * the error will be provided.
-         * @param e The exception that caused termination, or null if the disconnect was clean.
-         */
-        public void onConnectionDisconnected(HumlaException e);
-
-        /**
-         * Called if the user should be notified of a connection-related warning.
-         * @param warning A user-readable warning.
-         */
-        public void onConnectionWarning(String warning);
+        void onConnectionEstablished();
+        void onConnectionSynchronized();
+        void onConnectionHandshakeFailed(X509Certificate[] chain);
+        void onConnectionDisconnected(HumlaException e);
+        void onConnectionWarning(String warning);
     }
 }

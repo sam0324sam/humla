@@ -43,6 +43,7 @@ import javax.net.ssl.X509TrustManager;
 
 public class HumlaSSLSocketFactory {
     private static final String TAG = HumlaSSLSocketFactory.class.getName();
+    public static final int CONNECT_TIMEOUT_MS = 10_000;
 
     private SSLContext mContext;
     private HumlaTrustManagerWrapper mTrustWrapper;
@@ -53,10 +54,12 @@ public class HumlaSSLSocketFactory {
         KeyManagerFactory kmf = KeyManagerFactory.getInstance("X509");
         kmf.init(keystore, keystorePassword != null ? keystorePassword.toCharArray() : new char[0]);
 
-        if(trustStorePath != null) {
+        if (trustStorePath != null) {
             KeyStore trustStore = KeyStore.getInstance(trustStoreFormat);
-            FileInputStream fis = new FileInputStream(trustStorePath);
-            trustStore.load(fis, trustStorePassword.toCharArray());
+            char[] passwordChars = trustStorePassword != null ? trustStorePassword.toCharArray() : new char[0];
+            try (FileInputStream fis = new FileInputStream(trustStorePath)) {
+                trustStore.load(fis, passwordChars);
+            }
 
             TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
             tmf.init(trustStore);
@@ -76,12 +79,15 @@ public class HumlaSSLSocketFactory {
     public SSLSocket createTorSocket(String host, int port, String proxyHost, int proxyPort) throws IOException {
         Proxy proxy = new Proxy(Proxy.Type.SOCKS, new InetSocketAddress(proxyHost, proxyPort));
         Socket socket = new Socket(proxy);
-        socket.connect(InetSocketAddress.createUnresolved(host, port));
+        socket.connect(InetSocketAddress.createUnresolved(host, port), CONNECT_TIMEOUT_MS);
         return (SSLSocket) mContext.getSocketFactory().createSocket(socket, host, port, true);
     }
 
     public SSLSocket createSocket(String host, int port) throws IOException {
-        return (SSLSocket) mContext.getSocketFactory().createSocket(InetAddress.getByName(host), port);
+        InetAddress address = InetAddress.getByName(host);
+        Socket rawSocket = new Socket();
+        rawSocket.connect(new InetSocketAddress(address, port), CONNECT_TIMEOUT_MS);
+        return (SSLSocket) mContext.getSocketFactory().createSocket(rawSocket, host, port, true);
     }
 
     /**

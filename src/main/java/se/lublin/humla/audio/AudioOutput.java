@@ -19,6 +19,7 @@ package se.lublin.humla.audio;
 
 import android.media.AudioFormat;
 import android.media.AudioTrack;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
@@ -33,6 +34,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -49,19 +51,35 @@ import se.lublin.humla.protocol.AudioHandler;
  */
 public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListener {
     private static final String TAG = AudioOutput.class.getName();
+    private static final long INACTIVE_WAIT_TIMEOUT_MS = 250L;
+    private static final long STOP_JOIN_TIMEOUT_MS = 2000L;
 
-    private Map<Integer, AudioOutputSpeech> mAudioOutputs = new HashMap<>();
+    private final Map<Integer, AudioOutputSpeech> mAudioOutputs = new HashMap<>();
     private AudioTrack mAudioTrack;
-    private int mBufferSize;
+    /** Mix chunk size in 16-bit PCM samples (20ms = 960 shorts at 48kHz). */
+    private int mMixChunkSamples;
     private Thread mThread;
-    private final Object mInactiveLock = new Object(); // Lock that the audio thread waits on when there's no audio to play. Wake when we get a frame.
+    private final Object mInactiveLock = new Object();
+    private boolean mHasPendingAudio = false;
     private final Lock mPacketLock;
-    private boolean mRunning = false;
+    private volatile boolean mRunning = false;
     private volatile long mLastVoicePacketTime = 0;
-    private Handler mMainHandler;
-    private AudioOutputListener mListener;
+    private final Handler mMainHandler;
+    private final AudioOutputListener mListener;
     private final IAudioMixer<float[], short[]> mMixer;
     private ExecutorService mDecodeExecutorService;
+
+    // Reusable playback-thread scratch lists (accessed only on playback thread)
+    private final List<AudioOutputSpeech> mSnapshotScratch = new ArrayList<>(4);
+    private final List<IAudioMixerSource<float[]>> mSourcesScratch = new ArrayList<>(4);
+    private final List<AudioOutputSpeech> mDeadSpeechesScratch = new ArrayList<>(4);
+
+    // Core metrics (zero-allocation atomic counters)
+    private final AtomicLong mAudioTrackUnderrunCount = new AtomicLong(0);
+    private final AtomicLong mAudioTrackWriteErrors = new AtomicLong(0);
+    private final AtomicLong mJitterMissingFrames = new AtomicLong(0);
+    private final AtomicLong mOpusDecodeAvgUs = new AtomicLong(0);
+    private int mLastObservedTrackUnderruns = 0;
 
     public AudioOutput(AudioOutputListener listener) {
         mListener = listener;
@@ -82,58 +100,91 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
     }
 
     public Thread startPlaying(int audioStream) throws AudioInitializationException {
-        if (mThread != null || mRunning)
+        if (mThread != null || mRunning) {
             return null;
+        }
 
         int minBufferSize = AudioTrack.getMinBufferSize(AudioHandler.SAMPLE_RATE,
                 AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        mBufferSize = Math.min(minBufferSize, AudioHandler.FRAME_SIZE * 12);
-        Log.v(TAG, "Using buffer size " + mBufferSize + ", system's min buffer size: " + minBufferSize);
+        if (minBufferSize <= 0) {
+            throw new AudioInitializationException("Invalid AudioTrack min buffer size: " + minBufferSize);
+        }
+
+        // Separate AudioTrack byte buffer (>= minBufferSize) from mix chunk sample count (20ms = 960 shorts)
+        int trackBufferBytes = Math.max(minBufferSize, AudioHandler.FRAME_SIZE * 2 * 4);
+        mMixChunkSamples = AudioHandler.FRAME_SIZE * 2;
+        Log.v(TAG, "Using AudioTrack bufferBytes=" + trackBufferBytes
+                + " (min=" + minBufferSize + "), mixChunkSamples=" + mMixChunkSamples);
 
         try {
             mAudioTrack = new AudioTrack(audioStream,
                     AudioHandler.SAMPLE_RATE,
                     AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
-                    mBufferSize,
+                    trackBufferBytes,
                     AudioTrack.MODE_STREAM);
+            if (mAudioTrack.getState() != AudioTrack.STATE_INITIALIZED) {
+                mAudioTrack.release();
+                mAudioTrack = null;
+                throw new AudioInitializationException("AudioTrack failed to initialize");
+            }
         } catch (IllegalArgumentException e) {
             throw new AudioInitializationException(e);
         }
 
-        mThread = new Thread(this);
+        mLastObservedTrackUnderruns = 0;
+        synchronized (mInactiveLock) {
+            mHasPendingAudio = false;
+        }
+        // Set mRunning before starting thread so immediate stopPlaying() cannot miss it
+        mRunning = true;
+        mThread = new Thread(this, "HumlaAudioOutput");
         mThread.start();
         return mThread;
     }
 
     public void stopPlaying() {
-        if(!mRunning)
+        if (!mRunning && mThread == null) {
             return;
+        }
 
         mRunning = false;
         synchronized (mInactiveLock) {
-            mInactiveLock.notify(); // Wake inactive lock if active
+            mHasPendingAudio = true;
+            mInactiveLock.notifyAll();
         }
-        try {
-            mThread.join();
-        } catch (InterruptedException e) {
-            e.printStackTrace();
+        Thread thread = mThread;
+        if (thread != null) {
+            thread.interrupt();
+            try {
+                thread.join(STOP_JOIN_TIMEOUT_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            mThread = null;
         }
-        mThread = null;
 
         mPacketLock.lock();
-        for(AudioOutputSpeech speech : mAudioOutputs.values()) {
-            speech.destroy();
+        try {
+            for (AudioOutputSpeech speech : mAudioOutputs.values()) {
+                speech.destroy();
+            }
+            mAudioOutputs.clear();
+        } finally {
+            mPacketLock.unlock();
         }
-        mPacketLock.unlock();
 
-        mAudioOutputs.clear();
         if (mDecodeExecutorService != null) {
             mDecodeExecutorService.shutdownNow();
             mDecodeExecutorService = null;
         }
         if (mAudioTrack != null) {
-            mAudioTrack.release();
+            pollUnderrunCount(mAudioTrack);
+            try {
+                mAudioTrack.release();
+            } catch (Exception e) {
+                Log.w(TAG, "Error releasing AudioTrack", e);
+            }
             mAudioTrack = null;
         }
     }
@@ -142,109 +193,185 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
         return mRunning;
     }
 
+    public long getAudioTrackUnderrunCount() {
+        AudioTrack track = mAudioTrack;
+        if (track != null && mRunning) {
+            pollUnderrunCount(track);
+        }
+        return mAudioTrackUnderrunCount.get();
+    }
+
+    public long getAudioTrackWriteErrors() {
+        return mAudioTrackWriteErrors.get();
+    }
+
+    public long getJitterMissingFrames() {
+        return mJitterMissingFrames.get();
+    }
+
+    public long getOpusDecodeAvgUs() {
+        return mOpusDecodeAvgUs.get();
+    }
+
+    private void pollUnderrunCount(AudioTrack track) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                int current = track.getUnderrunCount();
+                int delta = current - mLastObservedTrackUnderruns;
+                if (delta > 0) {
+                    mAudioTrackUnderrunCount.addAndGet(delta);
+                    mLastObservedTrackUnderruns = current;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     @Override
     public void run() {
         Log.v(TAG, "Started thread.");
         android.os.Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
-        mRunning = true;
-        mAudioTrack.play();
+        final AudioTrack track = mAudioTrack;
+        if (track == null) {
+            mRunning = false;
+            return;
+        }
+        track.play();
 
-        final short[] mix = new short[mBufferSize];
+        final short[] mix = new short[mMixChunkSamples];
 
-        while(mRunning) {
-            if(fetchAudio(mix, 0, mBufferSize)) {
-                mAudioTrack.write(mix, 0, mBufferSize);
-            } else {
-                Log.v(TAG, "Pausing thread.");
-                synchronized (mInactiveLock) {
-                    mAudioTrack.flush();
-                    mAudioTrack.pause();
-
-                    try {
-                        mInactiveLock.wait();
-                    } catch (InterruptedException e) {
-                        e.printStackTrace();
-                    }
-
-                    mAudioTrack.play();
+        while (mRunning) {
+            if (fetchAudio(mix, 0, mMixChunkSamples)) {
+                int written = track.write(mix, 0, mMixChunkSamples);
+                if (written < 0) {
+                    mAudioTrackWriteErrors.incrementAndGet();
+                    Log.w(TAG, "AudioTrack.write error: " + written);
                 }
-                Log.v(TAG, "Resuming thread.");
+                pollUnderrunCount(track);
+            } else {
+                synchronized (mInactiveLock) {
+                    if (!mRunning) {
+                        break;
+                    }
+                    if (mHasPendingAudio) {
+                        mHasPendingAudio = false;
+                        continue;
+                    }
+                    Log.v(TAG, "Pausing thread.");
+                    track.flush();
+                    track.pause();
+
+                    while (mRunning && !mHasPendingAudio) {
+                        try {
+                            mInactiveLock.wait(INACTIVE_WAIT_TIMEOUT_MS);
+                        } catch (InterruptedException e) {
+                            break;
+                        }
+                    }
+                    mHasPendingAudio = false;
+                    if (!mRunning) {
+                        break;
+                    }
+                    track.play();
+                    Log.v(TAG, "Resuming thread.");
+                }
             }
         }
 
-        mAudioTrack.flush();
-        mAudioTrack.stop();
+        try {
+            track.flush();
+            track.stop();
+        } catch (IllegalStateException e) {
+            Log.w(TAG, "AudioTrack stop failed", e);
+        }
     }
 
     /**
      * Fetches audio data from registered audio output users and mixes them into the given buffer.
-     * TODO: add priority speaker support.
-     * @param buffer The buffer to mix output data into.
-     * @param bufferOffset The offset of the
-     * @param bufferSize The size of the buffer.
-     * @return true if the buffer contains audio data.
+     * Releases mPacketLock before decoding so UDP receive packets are never blocked by Opus decode.
      */
     private boolean fetchAudio(short[] buffer, int bufferOffset, int bufferSize) {
-        final List<IAudioMixerSource<float[]>> sources = new ArrayList<>(1);
+        mSnapshotScratch.clear();
+        mSourcesScratch.clear();
+        mDeadSpeechesScratch.clear();
+
+        mPacketLock.lock();
         try {
-            mPacketLock.lock();
-            int count = mAudioOutputs.size();
-            if (count == 0) {
+            if (mAudioOutputs.isEmpty()) {
                 return false;
             }
-            if (count == 1) {
-                // Fast path for single speaker (99.9% of half-duplex PTT traffic):
-                // Decode directly on the URGENT_AUDIO thread with zero Future/thread-pool overhead.
-                AudioOutputSpeech speech = mAudioOutputs.values().iterator().next();
-                AudioOutputSpeech.Result result = speech.call();
-                if (result.isAlive()) {
-                    sources.add(result);
-                } else {
-                    Log.v(TAG, "Deleted audio user " + speech.getUser().getName());
-                    mAudioOutputs.remove(speech.getSession());
-                    speech.destroy();
-                }
-            } else {
-                // Parallelize decoding when multiple speakers talk simultaneously
-                List<Future<AudioOutputSpeech.Result>> futureResults =
-                        getDecodeExecutor().invokeAll(mAudioOutputs.values());
-                for (Future<AudioOutputSpeech.Result> future : futureResults) {
-                    AudioOutputSpeech.Result result = future.get();
-                    if (result.isAlive()) {
-                        sources.add(result);
-                    } else {
-                        AudioOutputSpeech speech = result.getSpeechOutput();
-                        Log.v(TAG, "Deleted audio user " + speech.getUser().getName());
-                        mAudioOutputs.remove(speech.getSession());
-                        speech.destroy();
-                    }
-                }
-            }
-        } catch (InterruptedException e) {
-            e.printStackTrace();
-            return false;
-        } catch (ExecutionException e) {
-            e.printStackTrace();
-            return false;
-        } catch (Exception e) {
-            e.printStackTrace();
-            return false;
+            mSnapshotScratch.addAll(mAudioOutputs.values());
         } finally {
             mPacketLock.unlock();
         }
 
-        if (sources.isEmpty()) {
+        try {
+            int count = mSnapshotScratch.size();
+            if (count == 1) {
+                // Fast path for single speaker (99.9% of half-duplex PTT traffic):
+                // Decode directly on the URGENT_AUDIO thread with zero Future/thread-pool overhead.
+                AudioOutputSpeech speech = mSnapshotScratch.get(0);
+                AudioOutputSpeech.Result result = speech.call();
+                if (result.isAlive()) {
+                    mSourcesScratch.add(result);
+                } else {
+                    mDeadSpeechesScratch.add(speech);
+                }
+            } else {
+                // Parallelize decoding when multiple speakers talk simultaneously
+                List<Future<AudioOutputSpeech.Result>> futureResults =
+                        getDecodeExecutor().invokeAll(mSnapshotScratch);
+                for (Future<AudioOutputSpeech.Result> future : futureResults) {
+                    AudioOutputSpeech.Result result = future.get();
+                    if (result.isAlive()) {
+                        mSourcesScratch.add(result);
+                    } else {
+                        mDeadSpeechesScratch.add(result.getSpeechOutput());
+                    }
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (ExecutionException e) {
+            Log.w(TAG, "Error decoding audio speech", e);
+            return false;
+        } catch (Exception e) {
+            Log.w(TAG, "Unexpected error in fetchAudio", e);
+            return false;
+        }
+
+        if (!mDeadSpeechesScratch.isEmpty()) {
+            mPacketLock.lock();
+            try {
+                for (AudioOutputSpeech dead : mDeadSpeechesScratch) {
+                    AudioOutputSpeech current = mAudioOutputs.get(dead.getSession());
+                    if (current == dead) {
+                        Log.v(TAG, "Deleted audio user " + dead.getUser().getName());
+                        mAudioOutputs.remove(dead.getSession());
+                    }
+                }
+            } finally {
+                mPacketLock.unlock();
+            }
+            for (AudioOutputSpeech dead : mDeadSpeechesScratch) {
+                dead.destroy();
+            }
+        }
+
+        if (mSourcesScratch.isEmpty()) {
             return false;
         }
 
         Arrays.fill(buffer, bufferOffset, bufferOffset + bufferSize, (short) 0);
-        mMixer.mix(sources, buffer, bufferOffset, bufferSize);
+        mMixer.mix(mSourcesScratch, buffer, bufferOffset, bufferSize);
         return true;
     }
 
     public void queueVoiceData(byte[] data, HumlaUDPMessageType messageType) {
-        if(!mRunning)
+        if (!mRunning || data == null || data.length < 2) {
             return;
+        }
 
         mLastVoicePacketTime = android.os.SystemClock.elapsedRealtime();
 
@@ -253,38 +380,50 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
         pds.skip(1);
         int session = (int) pds.readLong();
         User user = mListener.getUser(session);
-        if(user != null && !user.isLocalMuted()) {
+        if (user != null && !user.isLocalMuted()) {
             // TODO check for whispers here
             int seq = (int) pds.readLong();
 
-            // Synchronize so we don't destroy an output while we add a buffer to it.
+            AudioOutputSpeech aop;
+            AudioOutputSpeech replaced = null;
             mPacketLock.lock();
-            AudioOutputSpeech aop = mAudioOutputs.get(session);
-            if(aop != null && aop.getCodec() != messageType) {
-                aop.destroy();
-                aop = null;
-            }
-            if(aop == null) {
-                try {
-                    aop = new AudioOutputSpeech(user, messageType, mBufferSize, this);
-                } catch (NativeAudioException e) {
-                    Log.v(TAG, "Failed to create audio user " + user.getName());
-                    e.printStackTrace();
+            try {
+                if (!mRunning) {
                     return;
                 }
-                Log.v(TAG, "Created audio user " + user.getName());
-                mAudioOutputs.put(session, aop);
+                aop = mAudioOutputs.get(session);
+                if (aop != null && aop.getCodec() != messageType) {
+                    replaced = aop;
+                    mAudioOutputs.remove(session);
+                    aop = null;
+                }
+                if (aop == null) {
+                    try {
+                        aop = new AudioOutputSpeech(user, messageType, mMixChunkSamples, this,
+                                mJitterMissingFrames, mOpusDecodeAvgUs);
+                    } catch (NativeAudioException e) {
+                        Log.w(TAG, "Failed to create audio user " + user.getName(), e);
+                        return;
+                    }
+                    Log.v(TAG, "Created audio user " + user.getName());
+                    mAudioOutputs.put(session, aop);
+                }
+            } finally {
+                mPacketLock.unlock();
             }
-            mPacketLock.unlock();
+
+            if (replaced != null) {
+                replaced.destroy();
+            }
 
             PacketBuffer dataBuffer = new PacketBuffer(pds.bufferBlock(pds.left()));
             aop.addFrameToBuffer(dataBuffer, msgFlags, seq);
 
             synchronized (mInactiveLock) {
-                mInactiveLock.notify();
+                mHasPendingAudio = true;
+                mInactiveLock.notifyAll();
             }
         }
-
     }
 
     public boolean hasActiveSpeech() {
@@ -310,7 +449,7 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
             @Override
             public void run() {
                 final User user = mListener.getUser(session);
-                if(user != null && user.getTalkState() != state) {
+                if (user != null && user.getTalkState() != state) {
                     user.setTalkState(state);
                     mListener.onUserTalkStateUpdated(user);
                 }
@@ -318,17 +457,17 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
         });
     }
 
-    public static interface AudioOutputListener {
+    public interface AudioOutputListener {
         /**
          * Called when a user's talking state is changed.
          * @param user The user whose talking state has been modified.
          */
-        public void onUserTalkStateUpdated(User user);
+        void onUserTalkStateUpdated(User user);
 
         /**
          * Used to set audio-related user data.
          * @return The user for the associated session.
          */
-        public User getUser(int session);
+        User getUser(int session);
     }
 }

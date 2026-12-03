@@ -17,10 +17,10 @@
 
 package se.lublin.humla.util;
 
+import android.util.Log;
+
 import java.security.cert.X509Certificate;
-import java.util.Collections;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import se.lublin.humla.model.IChannel;
 import se.lublin.humla.model.IMessage;
@@ -28,153 +28,235 @@ import se.lublin.humla.model.IUser;
 
 /**
  * A composite wrapper around Humla observers to easily broadcast to each observer.
- * Created by andrew on 12/07/14.
+ * Preserves registration order and isolates per-observer exceptions so a single faulty UI observer
+ * cannot disrupt core service observers.
  */
 public class HumlaCallbacks implements IHumlaObserver {
-    private final Set<IHumlaObserver> mCallbacks;
+    private static final String TAG = HumlaCallbacks.class.getName();
+    private final CopyOnWriteArrayList<IHumlaObserver> mCallbacks;
 
     public HumlaCallbacks() {
-        mCallbacks = Collections.newSetFromMap(new ConcurrentHashMap<IHumlaObserver, Boolean>());
+        mCallbacks = new CopyOnWriteArrayList<>();
     }
 
     public void registerObserver(IHumlaObserver observer) {
-        mCallbacks.add(observer);
+        if (observer != null) {
+            mCallbacks.addIfAbsent(observer);
+        }
     }
 
     public void unregisterObserver(IHumlaObserver observer) {
-        mCallbacks.remove(observer);
+        if (observer != null) {
+            mCallbacks.remove(observer);
+        }
     }
 
     @Override
     public void onConnected() {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onConnected();
+            try {
+                observer.onConnected();
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onConnected", t);
+            }
         }
     }
 
     @Override
     public void onConnecting() {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onConnecting();
+            try {
+                observer.onConnecting();
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onConnecting", t);
+            }
         }
     }
 
     @Override
     public void onDisconnected(HumlaException e) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onDisconnected(e);
+            try {
+                observer.onDisconnected(e);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onDisconnected", t);
+            }
         }
     }
 
     @Override
     public void onTLSHandshakeFailed(X509Certificate[] chain) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onTLSHandshakeFailed(chain);
+            try {
+                observer.onTLSHandshakeFailed(chain);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onTLSHandshakeFailed", t);
+            }
         }
     }
 
     @Override
     public void onChannelAdded(IChannel channel) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onChannelAdded(channel);
+            try {
+                observer.onChannelAdded(channel);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onChannelAdded", t);
+            }
         }
     }
 
     @Override
     public void onChannelStateUpdated(IChannel channel) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onChannelStateUpdated(channel);
+            try {
+                observer.onChannelStateUpdated(channel);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onChannelStateUpdated", t);
+            }
         }
     }
 
     @Override
     public void onChannelRemoved(IChannel channel) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onChannelRemoved(channel);
+            try {
+                observer.onChannelRemoved(channel);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onChannelRemoved", t);
+            }
         }
     }
 
     @Override
     public void onChannelPermissionsUpdated(IChannel channel) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onChannelPermissionsUpdated(channel);
+            try {
+                observer.onChannelPermissionsUpdated(channel);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onChannelPermissionsUpdated", t);
+            }
         }
     }
 
     @Override
     public void onUserConnected(IUser user) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onUserConnected(user);
+            try {
+                observer.onUserConnected(user);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onUserConnected", t);
+            }
         }
     }
 
     @Override
     public void onUserStateUpdated(IUser user) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onUserStateUpdated(user);
+            try {
+                observer.onUserStateUpdated(user);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onUserStateUpdated", t);
+            }
         }
     }
 
     @Override
     public void onUserTalkStateUpdated(IUser user) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onUserTalkStateUpdated(user);
+            try {
+                observer.onUserTalkStateUpdated(user);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onUserTalkStateUpdated", t);
+            }
         }
     }
 
     @Override
     public void onUserJoinedChannel(IUser user, IChannel newChannel, IChannel oldChannel) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onUserJoinedChannel(user, newChannel, oldChannel);
+            try {
+                observer.onUserJoinedChannel(user, newChannel, oldChannel);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onUserJoinedChannel", t);
+            }
         }
     }
 
     @Override
     public void onUserRemoved(IUser user, String reason) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onUserRemoved(user, reason);
+            try {
+                observer.onUserRemoved(user, reason);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onUserRemoved", t);
+            }
         }
     }
 
     @Override
     public void onPermissionDenied(String reason) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onPermissionDenied(reason);
+            try {
+                observer.onPermissionDenied(reason);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onPermissionDenied", t);
+            }
         }
     }
 
     @Override
     public void onMessageLogged(IMessage message) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onMessageLogged(message);
+            try {
+                observer.onMessageLogged(message);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onMessageLogged", t);
+            }
         }
     }
 
     @Override
     public void onVoiceTargetChanged(VoiceTargetMode mode) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onVoiceTargetChanged(mode);
+            try {
+                observer.onVoiceTargetChanged(mode);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onVoiceTargetChanged", t);
+            }
         }
     }
 
     @Override
     public void onLogInfo(String message) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onLogInfo(message);
+            try {
+                observer.onLogInfo(message);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onLogInfo", t);
+            }
         }
     }
 
     @Override
     public void onLogWarning(String message) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onLogWarning(message);
+            try {
+                observer.onLogWarning(message);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onLogWarning", t);
+            }
         }
     }
 
     @Override
     public void onLogError(String message) {
         for (IHumlaObserver observer : mCallbacks) {
-            observer.onLogError(message);
+            try {
+                observer.onLogError(message);
+            } catch (Throwable t) {
+                Log.e(TAG, "Observer failed in onLogError", t);
+            }
         }
     }
 }
