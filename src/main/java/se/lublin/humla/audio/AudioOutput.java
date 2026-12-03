@@ -258,8 +258,9 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
                         continue;
                     }
                     Log.v(TAG, "Pausing thread.");
-                    track.flush();
-                    track.pause();
+                    // Use stop() instead of flush()+pause() so MODE_STREAM drains the remaining
+                    // ~80ms hardware buffer cleanly without truncating the final syllable.
+                    track.stop();
 
                     while (mRunning && !mHasPendingAudio) {
                         try {

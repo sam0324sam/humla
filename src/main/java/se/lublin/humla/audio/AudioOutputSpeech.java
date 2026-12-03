@@ -44,7 +44,7 @@ import se.lublin.humla.protocol.AudioHandler;
  * Created by andrew on 16/07/13.
  */
 public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
-    private static final String TAG = AudioOutputSpeech.class.getName();
+    private static final String TAG = "AudioOutputSpeech";
 
     interface TalkStateListener {
         void onTalkStateUpdated(int session, TalkState state);
@@ -80,6 +80,16 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
     private Speex.JitterBufferPacket mPutPacket;
     private Speex.JitterBufferPacket mGetPacket;
     private TalkState mLastReportedTalkState = null;
+
+    // Lightweight RX quality counters (logged once on destroy to distinguish network vs mic issues)
+    private int mPutPackets = 0;
+    private int mExpectedNextSeq = -1;
+    private int mLostFrames = 0;
+    private int mMaxSeqGap = 0;
+    private int mOkPackets = 0;
+    private int mMissTicks = 0;
+    private int mMaxConsecMiss = 0;
+    private boolean mEndedByTerminator = false;
 
     private final TalkStateListener mTalkStateListener;
     private final AtomicLong mJitterMissingFrames;
@@ -124,10 +134,11 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
         }
 
         mJitterBuffer = new Speex.JitterBuffer(AudioHandler.FRAME_SIZE);
-        // Low-latency walkie-talkie jitter margin: 40ms (4 x 10ms frames) instead of 100ms, cutting 60ms RX latency
+        // Balanced walkie-talkie jitter margin: 70ms (7 x 10ms frames) absorbs Wi-Fi PSM / 4G jitter
+        // bursts without premature frame-skipping while staying 30ms leaner than upstream 100ms.
         IntPointer margin = new IntPointer(1);
         try {
-            margin.put(4 * AudioHandler.FRAME_SIZE);
+            margin.put(7 * AudioHandler.FRAME_SIZE);
             mJitterBuffer.control(Speex.JitterBuffer.JITTER_BUFFER_SET_MARGIN, margin);
         } finally {
             margin.deallocate();
@@ -191,6 +202,18 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                 int size = pb.left();
                 if (size <= 0) {
                     return;
+                }
+                mPutPackets++;
+                int framesInPacket = Math.max(1, samples / AudioHandler.FRAME_SIZE);
+                if (mExpectedNextSeq >= 0 && seq > mExpectedNextSeq) {
+                    int gap = seq - mExpectedNextSeq;
+                    mLostFrames += gap;
+                    if (gap > mMaxSeqGap) {
+                        mMaxSeqGap = gap;
+                    }
+                }
+                if (seq + framesInPacket > mExpectedNextSeq) {
+                    mExpectedNextSeq = seq + framesInPacket;
                 }
                 if (size > mPutDirectBuffer.capacity()) {
                     mPutDirectBuffer = ByteBuffer.allocateDirect(size);
@@ -303,6 +326,7 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                             packet.limit(packetLength);
                             PacketBuffer pb = new PacketBuffer(packet);
 
+                            mOkPackets++;
                             mMissCount = 0;
                             ucFlags = packetUserData;
 
@@ -342,7 +366,13 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                             mJitterMissingFrames.incrementAndGet();
                         }
                         mMissCount++;
-                        if (mMissCount > 10) {
+                        mMissTicks++;
+                        if (mMissCount > mMaxConsecMiss) {
+                            mMaxConsecMiss = mMissCount;
+                        }
+                        // Tolerate up to 350ms transient Wi-Fi/4G jitter before tearing down the speech stream;
+                        // normal PTT releases include the Opus terminator bit and still end immediately.
+                        if (mMissCount > 35) {
                             nextAlive = false;
                         }
                     }
@@ -373,6 +403,7 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                         }
 
                         if (mFrames.isEmpty() && mHasTerminator) {
+                            mEndedByTerminator = true;
                             nextAlive = false;
                         }
                     } else {
@@ -488,6 +519,14 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
         if (!mDestroyed.compareAndSet(false, true)) {
             return;
         }
+        Log.i(TAG, "RX stats [" + (mUser != null ? mUser.getName() : "?") + "]: "
+                + "put=" + mPutPackets
+                + " ok=" + mOkPackets
+                + " missTicks=" + mMissTicks
+                + " maxConsecMiss=" + mMaxConsecMiss + "(" + (mMaxConsecMiss * 10) + "ms)"
+                + " lostFrames=" + mLostFrames
+                + " maxSeqGap=" + mMaxSeqGap + "(" + (mMaxSeqGap * 10) + "ms)"
+                + " end=" + (mEndedByTerminator ? "terminator" : "timeout"));
         synchronized (mDecoderLock) {
             if (mDecoder != null) {
                 mDecoder.destroy();
