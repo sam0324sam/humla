@@ -139,8 +139,21 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
             // Enforce MODE_IN_COMMUNICATION for AudioManager, some AECs won't function without this.
             if (mAudioManager != null) {
                 mAudioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                if (!mBluetoothOn) {
+                    mAudioManager.setSpeakerphoneOn(true);
+                }
             }
             actualSource = MediaRecorder.AudioSource.VOICE_COMMUNICATION;
+        } else if (mAudioManager != null && !mBluetoothOn) {
+            // Proactively heal any lingering MODE_IN_COMMUNICATION / earpiece routing lock.
+            try {
+                mAudioManager.setSpeakerphoneOn(false);
+                if (mAudioManager.getMode() != AudioManager.MODE_NORMAL) {
+                    mAudioManager.setMode(AudioManager.MODE_NORMAL);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to restore MODE_NORMAL", e);
+            }
         }
         mAudioSource = actualSource;
 
@@ -378,6 +391,7 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
                 mHalfDuplexStreamMuted = false;
             }
             try {
+                mAudioManager.setSpeakerphoneOn(false);
                 mAudioManager.setMode(AudioManager.MODE_NORMAL);
             } catch (Exception e) {
                 Log.w(TAG, "Failed to restore AudioManager.MODE_NORMAL", e);
