@@ -73,6 +73,7 @@ import se.lublin.humla.util.HumlaCallbacks;
 import se.lublin.humla.util.HumlaDisconnectedException;
 import se.lublin.humla.util.HumlaException;
 import se.lublin.humla.util.HumlaLogger;
+import se.lublin.humla.util.LastChannelPolicy;
 import se.lublin.humla.util.IHumlaObserver;
 import se.lublin.humla.util.VoiceTargetMode;
 
@@ -163,6 +164,10 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
     private static final int INITIAL_RECONNECT_DELAY = 3000;
     private static final int MAX_RECONNECT_DELAY = 60000;
     private int mReconnectDelay = INITIAL_RECONNECT_DELAY;
+    /** Channel an auto-join is about to enter; other channels are not saved until it runs. */
+    private volatile int mPendingAutoJoinChannel = LastChannelPolicy.NONE;
+    /** Bumped per auto-join and on disconnect so a stale delayed join does nothing. */
+    private volatile int mAutoJoinGeneration = 0;
     private volatile boolean mReconnecting;
     private ConnectivityManager.NetworkCallback mNetworkCallback;
     private Network mActiveNetwork;
@@ -672,6 +677,8 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
 
     @Override
     public void onConnectionDisconnected(HumlaException e) {
+        mAutoJoinGeneration++;
+        mPendingAutoJoinChannel = LastChannelPolicy.NONE;
         if (e != null) {
             Log.e(TAG, "Connection lost: " + e.getMessage() + " (reason: " + e.getReason().name() + ")");
             mConnectionState = ConnectionState.CONNECTION_LOST;
@@ -1259,7 +1266,7 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
     }
 
     public void saveLastChannel(int channelId) {
-        if (channelId >= 0) {
+        if (LastChannelPolicy.shouldSave(channelId, mPendingAutoJoinChannel)) {
             try {
                 SharedPreferences prefs = getSharedPreferences("humla_channels", MODE_PRIVATE);
                 prefs.edit().putInt(getLastChannelPrefKey(), channelId).apply();
@@ -1282,9 +1289,15 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
     private void autoJoinLastChannel() {
         final int lastChannel = getLastSavedChannel();
         if (lastChannel >= 0) {
+            final int generation = ++mAutoJoinGeneration;
+            mPendingAutoJoinChannel = lastChannel;
             mHandler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
+                    if (generation != mAutoJoinGeneration) {
+                        return; // disconnected or superseded by a newer connection
+                    }
+                    mPendingAutoJoinChannel = LastChannelPolicy.NONE;
                     if (isSynchronized()) {
                         Log.i(TAG, "Auto-joining remembered channel ID: " + lastChannel);
                         try {
