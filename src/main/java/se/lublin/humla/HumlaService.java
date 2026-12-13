@@ -1244,7 +1244,7 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
         getConnection().sendTCPMessage(usb.build(), HumlaTCPMessageType.UserState);
 
         try {
-            if (session == getSessionId() && channel > 0) {
+            if (session == getSessionId() && channel >= 0) {
                 saveLastChannel(channel);
             }
         } catch (Exception ignored) {
@@ -1259,7 +1259,7 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
     }
 
     public void saveLastChannel(int channelId) {
-        if (channelId > 0) {
+        if (channelId >= 0) {
             try {
                 SharedPreferences prefs = getSharedPreferences("humla_channels", MODE_PRIVATE);
                 prefs.edit().putInt(getLastChannelPrefKey(), channelId).apply();
@@ -1281,7 +1281,7 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
 
     private void autoJoinLastChannel() {
         final int lastChannel = getLastSavedChannel();
-        if (lastChannel > 0) {
+        if (lastChannel >= 0) {
             mHandler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
