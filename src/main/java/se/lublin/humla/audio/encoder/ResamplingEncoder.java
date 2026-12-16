@@ -19,7 +19,7 @@ package se.lublin.humla.audio.encoder;
 
 import java.nio.BufferUnderflowException;
 
-import se.lublin.humla.audio.javacpp.Speex;
+import se.lublin.humla.audio.NativeAudio;
 import se.lublin.humla.exception.NativeAudioException;
 import se.lublin.humla.net.PacketBuffer;
 
@@ -31,7 +31,7 @@ public class ResamplingEncoder implements IEncoder {
     private static final int SPEEX_RESAMPLE_QUALITY = 3;
 
     private IEncoder mEncoder;
-    private Speex.SpeexResampler mResampler;
+    private long mResamplerHandle;
     private final int mInputSampleRate;
     private final int mTargetSampleRate;
     private final int mTargetFrameSize;
@@ -43,12 +43,17 @@ public class ResamplingEncoder implements IEncoder {
         mTargetSampleRate = targetSampleRate;
         mTargetFrameSize = targetFrameSize;
         mResampleBuffer = new short[mTargetFrameSize];
-        mResampler = new Speex.SpeexResampler(channels, inputSampleRate, targetSampleRate, SPEEX_RESAMPLE_QUALITY);
+        mResamplerHandle = NativeAudio.speexResamplerCreate(
+                channels, inputSampleRate, targetSampleRate, SPEEX_RESAMPLE_QUALITY);
     }
 
     @Override
     public int encode(short[] input, int inputSize) throws NativeAudioException {
-        mResampler.resample(input, mResampleBuffer);
+        if (mResamplerHandle != 0L) {
+            int inSamples = Math.min(inputSize, input.length);
+            NativeAudio.speexResamplerProcessInt(
+                    mResamplerHandle, 0, input, inSamples, mResampleBuffer, mTargetFrameSize);
+        }
         return mEncoder.encode(mResampleBuffer, mTargetFrameSize);
     }
 
@@ -73,15 +78,21 @@ public class ResamplingEncoder implements IEncoder {
     }
 
     public void setEncoder(IEncoder encoder) {
-        if(mEncoder != null) mEncoder.destroy();
+        if (mEncoder != null) {
+            mEncoder.destroy();
+        }
         mEncoder = encoder;
     }
 
     @Override
     public void destroy() {
-        mResampler.destroy();
-        mEncoder.destroy();
-        mResampler = null;
-        mEncoder = null;
+        if (mResamplerHandle != 0L) {
+            NativeAudio.speexResamplerDestroy(mResamplerHandle);
+            mResamplerHandle = 0L;
+        }
+        if (mEncoder != null) {
+            mEncoder.destroy();
+            mEncoder = null;
+        }
     }
 }

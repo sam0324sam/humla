@@ -17,11 +17,9 @@
 
 package se.lublin.humla.audio.encoder;
 
-import com.googlecode.javacpp.IntPointer;
-
 import java.nio.BufferUnderflowException;
 
-import se.lublin.humla.audio.javacpp.Speex;
+import se.lublin.humla.audio.NativeAudio;
 import se.lublin.humla.exception.NativeAudioException;
 import se.lublin.humla.net.PacketBuffer;
 
@@ -32,39 +30,34 @@ import se.lublin.humla.net.PacketBuffer;
  */
 public class PreprocessingEncoder implements IEncoder {
     private IEncoder mEncoder;
-    private Speex.SpeexPreprocessState mPreprocessor;
+    private long mHandle;
+    private final int mFrameSize;
 
     public PreprocessingEncoder(IEncoder encoder, int frameSize, int sampleRate) {
         mEncoder = encoder;
-        mPreprocessor = new Speex.SpeexPreprocessState(frameSize, sampleRate);
+        mFrameSize = frameSize;
+        mHandle = NativeAudio.speexPreprocessCreate(frameSize, sampleRate);
+        if (mHandle != 0L) {
+            NativeAudio.speexPreprocessCtlSetInt(mHandle, NativeAudio.SPEEX_PREPROCESS_SET_VAD, 0);
+            NativeAudio.speexPreprocessCtlSetInt(mHandle, NativeAudio.SPEEX_PREPROCESS_SET_AGC, 1);
+            NativeAudio.speexPreprocessCtlSetInt(mHandle, NativeAudio.SPEEX_PREPROCESS_SET_DENOISE, 1);
+            NativeAudio.speexPreprocessCtlSetInt(mHandle, NativeAudio.SPEEX_PREPROCESS_SET_DEREVERB, 1);
 
-        IntPointer arg = new IntPointer(1);
-        try {
-            arg.put(0);
-            mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_VAD, arg);
-            arg.put(1);
-            mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_AGC, arg);
-            mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_DENOISE, arg);
-            mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_DEREVERB, arg);
-
-            arg.put(30000);
-            mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_AGC_TARGET, arg);
+            NativeAudio.speexPreprocessCtlSetInt(mHandle, NativeAudio.SPEEX_PREPROCESS_SET_AGC_TARGET, 30000);
 
             // Maximum ambient noise attenuation: -30 dB for heavy vehicle/wind noise rejection
-            arg.put(-30);
-            mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_NOISE_SUPPRESS, arg);
+            NativeAudio.speexPreprocessCtlSetInt(mHandle, NativeAudio.SPEEX_PREPROCESS_SET_NOISE_SUPPRESS, -30);
 
             // Increase VAD difficulty
-            arg.put(99);
-            mPreprocessor.control(Speex.SpeexPreprocessState.SPEEX_PREPROCESS_SET_PROB_START, arg);
-        } finally {
-            arg.deallocate();
+            NativeAudio.speexPreprocessCtlSetInt(mHandle, NativeAudio.SPEEX_PREPROCESS_SET_PROB_START, 99);
         }
     }
 
     @Override
     public int encode(short[] input, int inputSize) throws NativeAudioException {
-        mPreprocessor.preprocess(input);
+        if (mHandle != 0L) {
+            NativeAudio.speexPreprocessRun(mHandle, input, Math.min(inputSize, mFrameSize));
+        }
         return mEncoder.encode(input, inputSize);
     }
 
@@ -89,15 +82,21 @@ public class PreprocessingEncoder implements IEncoder {
     }
 
     public void setEncoder(IEncoder encoder) {
-        if(mEncoder != null) mEncoder.destroy();
+        if (mEncoder != null) {
+            mEncoder.destroy();
+        }
         mEncoder = encoder;
     }
 
     @Override
     public void destroy() {
-        mPreprocessor.destroy();
-        mEncoder.destroy();
-        mPreprocessor = null;
-        mEncoder = null;
+        if (mHandle != 0L) {
+            NativeAudio.speexPreprocessDestroy(mHandle);
+            mHandle = 0L;
+        }
+        if (mEncoder != null) {
+            mEncoder.destroy();
+            mEncoder = null;
+        }
     }
 }

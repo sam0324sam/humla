@@ -1,0 +1,495 @@
+/*
+ * Copyright (C) 2026 Mumla PoC Contributors
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ */
+
+package se.lublin.humla.audio;
+
+import java.nio.ByteBuffer;
+
+import se.lublin.humla.exception.NativeAudioException;
+import se.lublin.humla.net.OcbAes128Native;
+
+/**
+ * Direct JNI bridge to the Opus, Speex, and JitterBuffer modules bundled into {@code libmumla_native.so}.
+ * Replaces the legacy {@code javacpp:0.7} wrapper and standalone {@code libjniopus.so}/{@code libjnispeex.so}.
+ */
+public final class NativeAudio {
+    public static final int OPUS_OK = 0;
+    public static final int OPUS_BAD_ARG = -1;
+    public static final int OPUS_APPLICATION_VOIP = 2048;
+
+    public static final int OPUS_SET_BITRATE_REQUEST = 4002;
+    public static final int OPUS_GET_BITRATE_REQUEST = 4003;
+    public static final int OPUS_SET_VBR_REQUEST = 4006;
+    public static final int OPUS_SET_COMPLEXITY_REQUEST = 4010;
+    public static final int OPUS_SET_INBAND_FEC_REQUEST = 4012;
+    public static final int OPUS_SET_PACKET_LOSS_PERC_REQUEST = 4014;
+    public static final int OPUS_SET_SIGNAL_REQUEST = 4024;
+    public static final int OPUS_SIGNAL_VOICE = 3001;
+
+    public static final int JITTER_BUFFER_OK = 0;
+    public static final int JITTER_BUFFER_MISSING = 1;
+    public static final int JITTER_BUFFER_INSERTION = 2;
+    public static final int JITTER_BUFFER_INTERNAL_ERROR = -1;
+    public static final int JITTER_BUFFER_BAD_ARGUMENT = -2;
+
+    public static final int JITTER_BUFFER_SET_MARGIN = 0;
+    public static final int JITTER_BUFFER_GET_MARGIN = 1;
+    public static final int JITTER_BUFFER_GET_AVAILABLE_COUNT = 3;
+
+    public static final int SPEEX_PREPROCESS_SET_DENOISE = 0;
+    public static final int SPEEX_PREPROCESS_SET_AGC = 2;
+    public static final int SPEEX_PREPROCESS_SET_VAD = 4;
+    public static final int SPEEX_PREPROCESS_SET_DEREVERB = 8;
+    public static final int SPEEX_PREPROCESS_SET_PROB_START = 14;
+    public static final int SPEEX_PREPROCESS_SET_NOISE_SUPPRESS = 18;
+    public static final int SPEEX_PREPROCESS_SET_AGC_TARGET = 46;
+
+    public static final int RESAMPLER_ERR_SUCCESS = 0;
+
+    private NativeAudio() {
+    }
+
+    public static boolean isAvailable() {
+        return OcbAes128Native.isAvailable();
+    }
+
+    private static void ensureLoaded() throws NativeAudioException {
+        if (!isAvailable()) {
+            throw new NativeAudioException("libmumla_native.so is not loaded");
+        }
+    }
+
+    public static long opusEncoderCreate(int sampleRate, int channels, int application, int[] outError)
+            throws NativeAudioException {
+        ensureLoaded();
+        return nativeOpusEncoderCreate(sampleRate, channels, application, outError);
+    }
+
+    public static int opusEncoderCtlSetInt(long handle, int request, int value) {
+        if (!isAvailable() || handle == 0L) {
+            return OPUS_BAD_ARG;
+        }
+        return nativeOpusEncoderCtlSetInt(handle, request, value);
+    }
+
+    public static int opusEncoderCtlGetInt(long handle, int request) {
+        if (!isAvailable() || handle == 0L) {
+            return OPUS_BAD_ARG;
+        }
+        return nativeOpusEncoderCtlGetInt(handle, request);
+    }
+
+    public static int opusEncode(long handle, short[] pcm, int frameSize, byte[] outData, int maxDataBytes) {
+        if (!isAvailable() || handle == 0L || pcm == null || outData == null) {
+            return OPUS_BAD_ARG;
+        }
+        return nativeOpusEncode(handle, pcm, frameSize, outData, maxDataBytes);
+    }
+
+    public static void opusEncoderDestroy(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeOpusEncoderDestroy(handle);
+        }
+    }
+
+    public static long opusDecoderCreate(int sampleRate, int channels, int[] outError)
+            throws NativeAudioException {
+        ensureLoaded();
+        return nativeOpusDecoderCreate(sampleRate, channels, outError);
+    }
+
+    public static int opusDecodeFloat(long handle, byte[] data, int offset, int len,
+                                      float[] outPcm, int frameSize, int decodeFec) {
+        if (!isAvailable() || handle == 0L || outPcm == null) {
+            return OPUS_BAD_ARG;
+        }
+        return nativeOpusDecodeFloat(handle, data, offset, len, outPcm, frameSize, decodeFec);
+    }
+
+    public static int opusDecodeShort(long handle, byte[] data, int offset, int len,
+                                      short[] outPcm, int frameSize, int decodeFec) {
+        if (!isAvailable() || handle == 0L || outPcm == null) {
+            return OPUS_BAD_ARG;
+        }
+        return nativeOpusDecodeShort(handle, data, offset, len, outPcm, frameSize, decodeFec);
+    }
+
+    public static void opusDecoderDestroy(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeOpusDecoderDestroy(handle);
+        }
+    }
+
+    public static int opusPacketGetNbFrames(byte[] data, int len) {
+        if (!isAvailable() || data == null || len <= 0) {
+            return OPUS_BAD_ARG;
+        }
+        return nativeOpusPacketGetNbFrames(data, len);
+    }
+
+    public static int opusPacketGetSamplesPerFrame(byte[] data, int sampleRate) {
+        if (!isAvailable() || data == null || data.length == 0) {
+            return OPUS_BAD_ARG;
+        }
+        return nativeOpusPacketGetSamplesPerFrame(data, sampleRate);
+    }
+
+    public static long jitterBufferCreate(int frameSize) throws NativeAudioException {
+        ensureLoaded();
+        return nativeJitterBufferCreate(frameSize);
+    }
+
+    public static int jitterBufferCtlSetInt(long handle, int request, int value) {
+        if (!isAvailable() || handle == 0L) {
+            return JITTER_BUFFER_BAD_ARGUMENT;
+        }
+        return nativeJitterBufferCtlSetInt(handle, request, value);
+    }
+
+    public static int jitterBufferCtlGetInt(long handle, int request) {
+        if (!isAvailable() || handle == 0L) {
+            return JITTER_BUFFER_BAD_ARGUMENT;
+        }
+        return nativeJitterBufferCtlGetInt(handle, request);
+    }
+
+    public static int jitterBufferGetPointerTimestamp(long handle) {
+        if (!isAvailable() || handle == 0L) {
+            return 0;
+        }
+        return nativeJitterBufferGetPointerTimestamp(handle);
+    }
+
+    public static void jitterBufferPut(long handle, byte[] data, int offset, int len,
+                                       int timestamp, int span, int sequence, int userData) {
+        if (!isAvailable() || handle == 0L || data == null || len <= 0) {
+            return;
+        }
+        nativeJitterBufferPut(handle, data, offset, len, timestamp, span, sequence, userData);
+    }
+
+    public static int jitterBufferGet(long handle, byte[] outData, int maxLen, int frameSize, int[] outMeta) {
+        if (!isAvailable() || handle == 0L || outData == null) {
+            return JITTER_BUFFER_BAD_ARGUMENT;
+        }
+        return nativeJitterBufferGet(handle, outData, maxLen, frameSize, outMeta);
+    }
+
+    public static int jitterBufferUpdateDelay(long handle) {
+        if (!isAvailable() || handle == 0L) {
+            return JITTER_BUFFER_BAD_ARGUMENT;
+        }
+        return nativeJitterBufferUpdateDelay(handle);
+    }
+
+    public static void jitterBufferTick(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeJitterBufferTick(handle);
+        }
+    }
+
+    public static void jitterBufferReset(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeJitterBufferReset(handle);
+        }
+    }
+
+    public static void jitterBufferDestroy(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeJitterBufferDestroy(handle);
+        }
+    }
+
+    public static long speexPreprocessCreate(int frameSize, int sampleRate) {
+        if (!isAvailable()) {
+            return 0L;
+        }
+        return nativeSpeexPreprocessCreate(frameSize, sampleRate);
+    }
+
+    public static int speexPreprocessCtlSetInt(long handle, int request, int value) {
+        if (!isAvailable() || handle == 0L) {
+            return -1;
+        }
+        return nativeSpeexPreprocessCtlSetInt(handle, request, value);
+    }
+
+    public static int speexPreprocessRun(long handle, short[] pcm, int frameSize) {
+        if (!isAvailable() || handle == 0L || pcm == null) {
+            return -1;
+        }
+        return nativeSpeexPreprocessRun(handle, pcm, frameSize);
+    }
+
+    public static void speexPreprocessDestroy(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeSpeexPreprocessDestroy(handle);
+        }
+    }
+
+    public static long speexResamplerCreate(int channels, int inRate, int outRate, int quality) {
+        if (!isAvailable()) {
+            return 0L;
+        }
+        return nativeSpeexResamplerCreate(channels, inRate, outRate, quality);
+    }
+
+    public static int speexResamplerProcessInt(long handle, int channelIndex, short[] inPcm, int inLen,
+                                               short[] outPcm, int outLen) {
+        if (!isAvailable() || handle == 0L || inPcm == null || outPcm == null) {
+            return -1;
+        }
+        return nativeSpeexResamplerProcessInt(handle, channelIndex, inPcm, inLen, outPcm, outLen);
+    }
+
+    public static void speexResamplerDestroy(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeSpeexResamplerDestroy(handle);
+        }
+    }
+
+    public static long speexDecoderCreate() throws NativeAudioException {
+        ensureLoaded();
+        return nativeSpeexDecoderCreate();
+    }
+
+    public static int speexDecodeFloat(long handle, byte[] data, int offset, int len,
+                                       float[] outPcm, int frameSize) {
+        if (!isAvailable() || handle == 0L || outPcm == null) {
+            return -1;
+        }
+        return nativeSpeexDecodeFloat(handle, data, offset, len, outPcm, frameSize);
+    }
+
+    public static int speexDecodeShort(long handle, byte[] data, int offset, int len,
+                                       short[] outPcm, int frameSize) {
+        if (!isAvailable() || handle == 0L || outPcm == null) {
+            return -1;
+        }
+        return nativeSpeexDecodeShort(handle, data, offset, len, outPcm, frameSize);
+    }
+
+    public static void speexDecoderDestroy(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeSpeexDecoderDestroy(handle);
+        }
+    }
+
+    private static byte[] extractDirectBytes(ByteBuffer input, int inputSize, byte[] scratch) {
+        byte[] buf = scratch.length >= inputSize ? scratch : new byte[inputSize];
+        int savedPos = input.position();
+        input.get(buf, 0, inputSize);
+        input.position(savedPos);
+        return buf;
+    }
+
+    public static class OpusDecoder implements IDecoder {
+        private long mHandle;
+        private byte[] mDirectScratch = new byte[1024];
+
+        public OpusDecoder(int sampleRate, int channels) throws NativeAudioException {
+            int[] error = new int[1];
+            mHandle = opusDecoderCreate(sampleRate, channels, error);
+            if (mHandle == 0L || error[0] < 0) {
+                if (mHandle != 0L) {
+                    opusDecoderDestroy(mHandle);
+                    mHandle = 0L;
+                }
+                throw new NativeAudioException("Opus decoder initialization failed with error: " + error[0]);
+            }
+        }
+
+        @Override
+        public int decodeFloat(ByteBuffer input, int inputSize, float[] output, int frameSize)
+                throws NativeAudioException {
+            if (mHandle == 0L) {
+                throw new NativeAudioException("Opus decoder already destroyed");
+            }
+            int result;
+            if (input == null || inputSize <= 0) {
+                result = opusDecodeFloat(mHandle, null, 0, 0, output, frameSize, 0);
+            } else if (input.hasArray()) {
+                result = opusDecodeFloat(
+                        mHandle,
+                        input.array(),
+                        input.arrayOffset() + input.position(),
+                        inputSize,
+                        output,
+                        frameSize,
+                        0);
+            } else {
+                byte[] buf = extractDirectBytes(input, inputSize, mDirectScratch);
+                mDirectScratch = buf;
+                result = opusDecodeFloat(mHandle, buf, 0, inputSize, output, frameSize, 0);
+            }
+            if (result < 0) {
+                throw new NativeAudioException("Opus decoding failed with error: " + result);
+            }
+            return result;
+        }
+
+        @Override
+        public int decodeShort(ByteBuffer input, int inputSize, short[] output, int frameSize)
+                throws NativeAudioException {
+            if (mHandle == 0L) {
+                throw new NativeAudioException("Opus decoder already destroyed");
+            }
+            int result;
+            if (input == null || inputSize <= 0) {
+                result = opusDecodeShort(mHandle, null, 0, 0, output, frameSize, 0);
+            } else if (input.hasArray()) {
+                result = opusDecodeShort(
+                        mHandle,
+                        input.array(),
+                        input.arrayOffset() + input.position(),
+                        inputSize,
+                        output,
+                        frameSize,
+                        0);
+            } else {
+                byte[] buf = extractDirectBytes(input, inputSize, mDirectScratch);
+                mDirectScratch = buf;
+                result = opusDecodeShort(mHandle, buf, 0, inputSize, output, frameSize, 0);
+            }
+            if (result < 0) {
+                throw new NativeAudioException("Opus decoding failed with error: " + result);
+            }
+            return result;
+        }
+
+        @Override
+        public void destroy() {
+            if (mHandle != 0L) {
+                opusDecoderDestroy(mHandle);
+                mHandle = 0L;
+            }
+        }
+    }
+
+    public static class SpeexDecoder implements IDecoder {
+        private long mHandle;
+        private byte[] mDirectScratch = new byte[512];
+
+        public SpeexDecoder() throws NativeAudioException {
+            mHandle = speexDecoderCreate();
+            if (mHandle == 0L) {
+                throw new NativeAudioException("Speex decoder initialization failed");
+            }
+        }
+
+        @Override
+        public int decodeFloat(ByteBuffer input, int inputSize, float[] output, int frameSize)
+                throws NativeAudioException {
+            if (mHandle == 0L) {
+                throw new NativeAudioException("Speex decoder already destroyed");
+            }
+            int result;
+            if (input == null || inputSize <= 0) {
+                result = speexDecodeFloat(mHandle, null, 0, 0, output, frameSize);
+            } else if (input.hasArray()) {
+                result = speexDecodeFloat(
+                        mHandle,
+                        input.array(),
+                        input.arrayOffset() + input.position(),
+                        inputSize,
+                        output,
+                        frameSize);
+            } else {
+                byte[] buf = extractDirectBytes(input, inputSize, mDirectScratch);
+                mDirectScratch = buf;
+                result = speexDecodeFloat(mHandle, buf, 0, inputSize, output, frameSize);
+            }
+            if (result < 0) {
+                throw new NativeAudioException("Speex decoding failed with error: " + result);
+            }
+            return result;
+        }
+
+        @Override
+        public int decodeShort(ByteBuffer input, int inputSize, short[] output, int frameSize)
+                throws NativeAudioException {
+            if (mHandle == 0L) {
+                throw new NativeAudioException("Speex decoder already destroyed");
+            }
+            int result;
+            if (input == null || inputSize <= 0) {
+                result = speexDecodeShort(mHandle, null, 0, 0, output, frameSize);
+            } else if (input.hasArray()) {
+                result = speexDecodeShort(
+                        mHandle,
+                        input.array(),
+                        input.arrayOffset() + input.position(),
+                        inputSize,
+                        output,
+                        frameSize);
+            } else {
+                byte[] buf = extractDirectBytes(input, inputSize, mDirectScratch);
+                mDirectScratch = buf;
+                result = speexDecodeShort(mHandle, buf, 0, inputSize, output, frameSize);
+            }
+            if (result < 0) {
+                throw new NativeAudioException("Speex decoding failed with error: " + result);
+            }
+            return result;
+        }
+
+        @Override
+        public void destroy() {
+            if (mHandle != 0L) {
+                speexDecoderDestroy(mHandle);
+                mHandle = 0L;
+            }
+        }
+    }
+
+    private static native long nativeOpusEncoderCreate(int sampleRate, int channels, int application, int[] outError);
+    private static native int nativeOpusEncoderCtlSetInt(long handle, int request, int value);
+    private static native int nativeOpusEncoderCtlGetInt(long handle, int request);
+    private static native int nativeOpusEncode(long handle, short[] pcm, int frameSize, byte[] outData, int maxDataBytes);
+    private static native void nativeOpusEncoderDestroy(long handle);
+
+    private static native long nativeOpusDecoderCreate(int sampleRate, int channels, int[] outError);
+    private static native int nativeOpusDecodeFloat(long handle, byte[] data, int offset, int len,
+                                                    float[] outPcm, int frameSize, int decodeFec);
+    private static native int nativeOpusDecodeShort(long handle, byte[] data, int offset, int len,
+                                                    short[] outPcm, int frameSize, int decodeFec);
+    private static native void nativeOpusDecoderDestroy(long handle);
+    private static native int nativeOpusPacketGetNbFrames(byte[] data, int len);
+    private static native int nativeOpusPacketGetSamplesPerFrame(byte[] data, int sampleRate);
+
+    private static native long nativeJitterBufferCreate(int frameSize);
+    private static native int nativeJitterBufferCtlSetInt(long handle, int request, int value);
+    private static native int nativeJitterBufferCtlGetInt(long handle, int request);
+    private static native int nativeJitterBufferGetPointerTimestamp(long handle);
+    private static native void nativeJitterBufferPut(long handle, byte[] data, int offset, int len,
+                                                     int timestamp, int span, int sequence, int userData);
+    private static native int nativeJitterBufferGet(long handle, byte[] outData, int maxLen, int frameSize, int[] outMeta);
+    private static native int nativeJitterBufferUpdateDelay(long handle);
+    private static native void nativeJitterBufferTick(long handle);
+    private static native void nativeJitterBufferReset(long handle);
+    private static native void nativeJitterBufferDestroy(long handle);
+
+    private static native long nativeSpeexPreprocessCreate(int frameSize, int sampleRate);
+    private static native int nativeSpeexPreprocessCtlSetInt(long handle, int request, int value);
+    private static native int nativeSpeexPreprocessRun(long handle, short[] pcm, int frameSize);
+    private static native void nativeSpeexPreprocessDestroy(long handle);
+
+    private static native long nativeSpeexResamplerCreate(int channels, int inRate, int outRate, int quality);
+    private static native int nativeSpeexResamplerProcessInt(long handle, int channelIndex,
+                                                             short[] inPcm, int inLen,
+                                                             short[] outPcm, int outLen);
+    private static native void nativeSpeexResamplerDestroy(long handle);
+
+    private static native long nativeSpeexDecoderCreate();
+    private static native int nativeSpeexDecodeFloat(long handle, byte[] data, int offset, int len,
+                                                     float[] outPcm, int frameSize);
+    private static native int nativeSpeexDecodeShort(long handle, byte[] data, int offset, int len,
+                                                     short[] outPcm, int frameSize);
+    private static native void nativeSpeexDecoderDestroy(long handle);
+}

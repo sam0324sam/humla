@@ -19,8 +19,6 @@ package se.lublin.humla.audio;
 
 import android.util.Log;
 
-import com.googlecode.javacpp.IntPointer;
-
 import java.nio.BufferOverflowException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
@@ -31,8 +29,6 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
-import se.lublin.humla.audio.javacpp.Opus;
-import se.lublin.humla.audio.javacpp.Speex;
 import se.lublin.humla.exception.NativeAudioException;
 import se.lublin.humla.model.TalkState;
 import se.lublin.humla.model.User;
@@ -51,7 +47,7 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
     }
 
     private IDecoder mDecoder;
-    private Speex.JitterBuffer mJitterBuffer;
+    private long mJitterHandle;
     private final Object mJitterLock = new Object();
     private final Object mDecoderLock = new Object();
     private final AtomicBoolean mDestroyed = new AtomicBoolean(false);
@@ -72,13 +68,10 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
     private boolean mLastAlive = true;
     private int mBufferFilled, mLastConsume = 0;
     private int ucFlags;
-    private IntPointer avail = new IntPointer(1);
-    private IntPointer mDelayPointer = new IntPointer(1);
-    private final ByteBuffer mDirectPacketBuffer = ByteBuffer.allocateDirect(4096);
-    private ByteBuffer mPutDirectBuffer = ByteBuffer.allocateDirect(4096);
+    private byte[] mPutBuffer = new byte[4096];
+    private final byte[] mGetBuffer = new byte[4096];
+    private final int[] mGetMeta = new int[2];
     private byte[] mOpusHeaderScratch = new byte[1024];
-    private Speex.JitterBufferPacket mPutPacket;
-    private Speex.JitterBufferPacket mGetPacket;
     private TalkState mLastReportedTalkState = null;
 
     // Lightweight RX quality counters (logged once on destroy to distinguish network vs mic issues)
@@ -113,10 +106,10 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
         switch (codec) {
             case UDPVoiceOpus:
                 mAudioBufferSize *= 12;
-                mDecoder = new Opus.OpusDecoder(AudioHandler.SAMPLE_RATE, 1);
+                mDecoder = new NativeAudio.OpusDecoder(AudioHandler.SAMPLE_RATE, 1);
                 break;
             case UDPVoiceSpeex:
-                mDecoder = new Speex.SpeexDecoder();
+                mDecoder = new NativeAudio.SpeexDecoder();
                 break;
             default:
                 throw new NativeAudioException("Unsupported legacy codec (Opus-only build): " + codec);
@@ -133,19 +126,16 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
             mFadeIn[i] = mFadeOut[AudioHandler.FRAME_SIZE - i - 1] = (float) Math.sin((float) i * mul);
         }
 
-        mJitterBuffer = new Speex.JitterBuffer(AudioHandler.FRAME_SIZE);
+        mJitterHandle = NativeAudio.jitterBufferCreate(AudioHandler.FRAME_SIZE);
+        if (mJitterHandle == 0L) {
+            mDecoder.destroy();
+            mDecoder = null;
+            throw new NativeAudioException("Failed to initialize Speex jitter buffer");
+        }
         // Balanced walkie-talkie jitter margin: 70ms (7 x 10ms frames) absorbs Wi-Fi PSM / 4G jitter
         // bursts without premature frame-skipping while staying 30ms leaner than upstream 100ms.
-        IntPointer margin = new IntPointer(1);
-        try {
-            margin.put(7 * AudioHandler.FRAME_SIZE);
-            mJitterBuffer.control(Speex.JitterBuffer.JITTER_BUFFER_SET_MARGIN, margin);
-        } finally {
-            margin.deallocate();
-        }
-
-        mPutPacket = new Speex.JitterBufferPacket(mPutDirectBuffer, 0, 0, 0, 0, 0);
-        mGetPacket = new Speex.JitterBufferPacket(mDirectPacketBuffer, 4096, 0, 0, 0, 0);
+        NativeAudio.jitterBufferCtlSetInt(
+                mJitterHandle, NativeAudio.JITTER_BUFFER_SET_MARGIN, 7 * AudioHandler.FRAME_SIZE);
     }
 
     public boolean isDestroyed() {
@@ -158,7 +148,7 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
         }
 
         synchronized (mJitterLock) {
-            if (mDestroyed.get() || mJitterBuffer == null || mPutPacket == null) {
+            if (mDestroyed.get() || mJitterHandle == 0L) {
                 return;
             }
             try {
@@ -173,11 +163,12 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                         }
                         pb.readBytes(mOpusHeaderScratch, 0, size);
 
-                        int frames = Opus.opus_packet_get_nb_frames(mOpusHeaderScratch, size);
+                        int frames = NativeAudio.opusPacketGetNbFrames(mOpusHeaderScratch, size);
                         if (frames <= 0) {
                             return;
                         }
-                        int spf = Opus.opus_packet_get_samples_per_frame(mOpusHeaderScratch, AudioHandler.SAMPLE_RATE);
+                        int spf = NativeAudio.opusPacketGetSamplesPerFrame(
+                                mOpusHeaderScratch, AudioHandler.SAMPLE_RATE);
                         if (spf <= 0) {
                             return;
                         }
@@ -215,20 +206,20 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                 if (seq + framesInPacket > mExpectedNextSeq) {
                     mExpectedNextSeq = seq + framesInPacket;
                 }
-                if (size > mPutDirectBuffer.capacity()) {
-                    mPutDirectBuffer = ByteBuffer.allocateDirect(size);
+                if (size > mPutBuffer.length) {
+                    mPutBuffer = new byte[size];
                 }
-                mPutDirectBuffer.clear();
-                pb.copyTo(mPutDirectBuffer, size);
-                mPutDirectBuffer.flip();
+                pb.readBytes(mPutBuffer, 0, size);
 
-                mPutPacket.setData(mPutDirectBuffer);
-                mPutPacket.setLength(size);
-                mPutPacket.setTimestamp(AudioHandler.FRAME_SIZE * seq);
-                mPutPacket.setSpan(samples);
-                mPutPacket.setSequence(0);
-                mPutPacket.setUserData(flags);
-                mJitterBuffer.put(mPutPacket);
+                NativeAudio.jitterBufferPut(
+                        mJitterHandle,
+                        mPutBuffer,
+                        0,
+                        size,
+                        AudioHandler.FRAME_SIZE * seq,
+                        samples,
+                        0,
+                        flags & 0xFF);
             } catch (BufferOverflowException | BufferUnderflowException e) {
                 Log.w(TAG, "Malformed voice packet dropped for user " + mUser.getName(), e);
             }
@@ -272,13 +263,13 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                 int ts;
                 float availPackets;
                 synchronized (mJitterLock) {
-                    if (mDestroyed.get() || mJitterBuffer == null || avail == null) {
+                    if (mDestroyed.get() || mJitterHandle == 0L) {
                         return new Result(this, false, mBuffer, 0);
                     }
-                    avail.put(0);
-                    ts = mJitterBuffer.getPointerTimestamp();
-                    mJitterBuffer.control(Speex.JitterBuffer.JITTER_BUFFER_GET_AVAILABLE_COUNT, avail);
-                    availPackets = (float) avail.get();
+                    ts = NativeAudio.jitterBufferGetPointerTimestamp(mJitterHandle);
+                    int availCount = NativeAudio.jitterBufferCtlGetInt(
+                            mJitterHandle, NativeAudio.JITTER_BUFFER_GET_AVAILABLE_COUNT);
+                    availPackets = (float) Math.max(0, availCount);
                 }
 
                 // Ensure enough packets are buffered before starting decoding to prevent metallic 'twang'
@@ -296,35 +287,29 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                 }
 
                 if (mFrames.isEmpty()) {
-                    mDirectPacketBuffer.clear();
-                    ByteBuffer packet = mDirectPacketBuffer;
                     int result;
                     int packetLength = 0;
                     int packetUserData = 0;
 
                     synchronized (mJitterLock) {
-                        if (mDestroyed.get() || mJitterBuffer == null || mGetPacket == null) {
+                        if (mDestroyed.get() || mJitterHandle == 0L) {
                             return new Result(this, false, mBuffer, 0);
                         }
-                        mGetPacket.setData(packet);
-                        mGetPacket.setLength(packet.capacity());
-                        mGetPacket.setTimestamp(0);
-                        mGetPacket.setSpan(0);
-                        mGetPacket.setSequence(0);
-                        mGetPacket.setUserData(0);
-                        result = mJitterBuffer.get(mGetPacket, null);
-                        if (result == Speex.JitterBuffer.JITTER_BUFFER_OK) {
-                            packetLength = mGetPacket.getLength();
-                            packetUserData = mGetPacket.getUserData();
+                        mGetMeta[0] = 0;
+                        mGetMeta[1] = 0;
+                        result = NativeAudio.jitterBufferGet(
+                                mJitterHandle, mGetBuffer, mGetBuffer.length, AudioHandler.FRAME_SIZE, mGetMeta);
+                        if (result == NativeAudio.JITTER_BUFFER_OK) {
+                            packetLength = mGetMeta[0];
+                            packetUserData = mGetMeta[1];
                         } else {
-                            mJitterBuffer.updateDelay(mGetPacket, null);
+                            NativeAudio.jitterBufferUpdateDelay(mJitterHandle);
                         }
                     }
 
-                    if (result == Speex.JitterBuffer.JITTER_BUFFER_OK) {
-                        if (packetLength >= 0 && packetLength <= packet.capacity()) {
-                            packet.limit(packetLength);
-                            PacketBuffer pb = new PacketBuffer(packet);
+                    if (result == NativeAudio.JITTER_BUFFER_OK) {
+                        if (packetLength >= 0 && packetLength <= mGetBuffer.length) {
+                            PacketBuffer pb = new PacketBuffer(mGetBuffer, packetLength);
 
                             mOkPackets++;
                             mMissCount = 0;
@@ -394,11 +379,10 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
 
                         if (mFrames.isEmpty()) {
                             synchronized (mJitterLock) {
-                                if (mDestroyed.get() || mJitterBuffer == null || mDelayPointer == null) {
+                                if (mDestroyed.get() || mJitterHandle == 0L) {
                                     return new Result(this, false, mBuffer, 0);
                                 }
-                                mDelayPointer.put(0);
-                                mJitterBuffer.updateDelay(null, mDelayPointer);
+                                NativeAudio.jitterBufferUpdateDelay(mJitterHandle);
                             }
                         }
 
@@ -435,11 +419,11 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                 }
 
                 synchronized (mJitterLock) {
-                    if (mDestroyed.get() || mJitterBuffer == null) {
+                    if (mDestroyed.get() || mJitterHandle == 0L) {
                         return new Result(this, false, mBuffer, 0);
                     }
                     for (int i = decodedSamples / AudioHandler.FRAME_SIZE; i > 0; i--) {
-                        mJitterBuffer.tick();
+                        NativeAudio.jitterBufferTick(mJitterHandle);
                     }
                 }
             }
@@ -534,25 +518,9 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
             }
         }
         synchronized (mJitterLock) {
-            if (mJitterBuffer != null) {
-                mJitterBuffer.destroy();
-                mJitterBuffer = null;
-            }
-            if (mPutPacket != null) {
-                mPutPacket.deallocate();
-                mPutPacket = null;
-            }
-            if (mGetPacket != null) {
-                mGetPacket.deallocate();
-                mGetPacket = null;
-            }
-            if (avail != null) {
-                avail.deallocate();
-                avail = null;
-            }
-            if (mDelayPointer != null) {
-                mDelayPointer.deallocate();
-                mDelayPointer = null;
+            if (mJitterHandle != 0L) {
+                NativeAudio.jitterBufferDestroy(mJitterHandle);
+                mJitterHandle = 0L;
             }
         }
     }
