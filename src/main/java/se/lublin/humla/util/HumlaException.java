@@ -75,7 +75,11 @@ public class HumlaException extends Exception implements Parcelable {
 
     private HumlaException(Parcel in) {
         super(in.readString(), (Throwable) in.readSerializable());
-        mReason = HumlaDisconnectReason.values()[in.readInt()];
+        int ordinal = in.readInt();
+        HumlaDisconnectReason[] values = HumlaDisconnectReason.values();
+        mReason = (ordinal >= 0 && ordinal < values.length)
+                ? values[ordinal]
+                : HumlaDisconnectReason.OTHER_ERROR;
         mReject = (Mumble.Reject) in.readSerializable();
         mUserRemove = (Mumble.UserRemove) in.readSerializable();
     }
@@ -100,7 +104,7 @@ public class HumlaException extends Exception implements Parcelable {
     public void writeToParcel(Parcel dest, int flags) {
         dest.writeString(getMessage());
         dest.writeSerializable(getCause());
-        dest.writeInt(mReason.ordinal());
+        dest.writeInt(mReason != null ? mReason.ordinal() : HumlaDisconnectReason.OTHER_ERROR.ordinal());
         dest.writeSerializable(mReject);
         dest.writeSerializable(mUserRemove);
     }
@@ -109,6 +113,13 @@ public class HumlaException extends Exception implements Parcelable {
         REJECT,
         USER_REMOVE,
         CONNECTION_ERROR,
-        OTHER_ERROR
+        OTHER_ERROR,
+        DNS_FAILED,
+        CONNECT_TIMEOUT,
+        TLS_HANDSHAKE_FAILED,
+        PING_TIMEOUT,
+        SOCKET_EOF,
+        SOCKET_IO_ERROR,
+        NETWORK_LOST
     }
 }

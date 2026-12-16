@@ -30,7 +30,7 @@ import java.util.concurrent.locks.ReentrantLock;
 public class ToggleInputMode implements IInputMode {
     private static final String TAG = ToggleInputMode.class.getName();
 
-    private boolean mInputOn;
+    private volatile boolean mInputOn;
     private final Lock mToggleLock;
     private final Condition mToggleCondition;
 
@@ -50,9 +50,12 @@ public class ToggleInputMode implements IInputMode {
 
     public void setTalkingOn(boolean talking) {
         mToggleLock.lock();
-        mInputOn = talking;
-        mToggleCondition.signalAll();
-        mToggleLock.unlock();
+        try {
+            mInputOn = talking;
+            mToggleCondition.signalAll();
+        } finally {
+            mToggleLock.unlock();
+        }
     }
 
     @Override
@@ -63,16 +66,22 @@ public class ToggleInputMode implements IInputMode {
     @Override
     public void waitForInput() {
         mToggleLock.lock();
-        if (!mInputOn) {
-            Log.v(TAG, "PTT: Suspending audio input.");
-            long startTime = System.currentTimeMillis();
-            try {
-                mToggleCondition.await();
-            } catch (InterruptedException e) {
-                Log.w(TAG, "Blocking for PTT interrupted, likely due to input thread shutdown.");
+        try {
+            if (!mInputOn) {
+                Log.v(TAG, "PTT: Suspending audio input.");
+                long startTime = System.currentTimeMillis();
+                try {
+                    while (!mInputOn) {
+                        mToggleCondition.await();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    Log.w(TAG, "Blocking for PTT interrupted, likely due to input thread shutdown.");
+                }
+                Log.v(TAG, "PTT: Suspended audio input for " + (System.currentTimeMillis() - startTime) + "ms.");
             }
-            Log.v(TAG, "PTT: Suspended audio input for " + (System.currentTimeMillis() - startTime) + "ms.");
+        } finally {
+            mToggleLock.unlock();
         }
-        mToggleLock.unlock();
     }
 }

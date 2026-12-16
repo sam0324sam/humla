@@ -17,11 +17,11 @@
 
 package se.lublin.humla.model;
 
+import android.os.Looper;
 import android.os.Parcel;
 import android.os.Parcelable;
 import android.util.Log;
-
-import com.google.common.net.InetAddresses;
+import android.util.Patterns;
 
 import org.minidns.hla.ResolverApi;
 import org.minidns.hla.SrvResolverResult;
@@ -38,6 +38,7 @@ import se.lublin.humla.Constants;
 
 public class Server implements Parcelable {
     private static final String TAG = Server.class.getName();
+    private static final long SRV_RESOLVE_TIMEOUT_MS = 3_000L;
 
     private long mId;
     private String mName;
@@ -46,8 +47,8 @@ public class Server implements Parcelable {
     private String mUsername;
     private String mPassword;
 
-    private String mResolvedHost = null;
-    private int mResolvedPort;
+    private volatile String mResolvedHost = null;
+    private volatile int mResolvedPort;
 
     public static final Parcelable.Creator<Server> CREATOR = new Parcelable.Creator<Server>() {
 
@@ -165,12 +166,42 @@ public class Server implements Parcelable {
 
     public String getSrvHost() {
         srvResolve();
-        return mResolvedHost;
+        String resolved = mResolvedHost;
+        return resolved != null ? resolved : mHost;
     }
 
     public int getSrvPort() {
         srvResolve();
-        return mResolvedPort;
+        if (mResolvedHost != null) {
+            return mResolvedPort;
+        }
+        return mPort != 0 ? mPort : Constants.DEFAULT_PORT;
+    }
+
+    private static boolean isOnMainThread() {
+        try {
+            Looper main = Looper.getMainLooper();
+            return main != null && main == Looper.myLooper();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isIpLiteral(String host) {
+        if (host == null || host.isEmpty()) return false;
+        // IPv4 literal
+        if (Patterns.IP_ADDRESS.matcher(host).matches()) return true;
+        // IPv6 literal (contains colon and only hex/colon/dot/brackets)
+        if (host.indexOf(':') >= 0) {
+            for (int i = 0; i < host.length(); i++) {
+                char c = host.charAt(i);
+                boolean ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+                        || c == ':' || c == '.' || c == '[' || c == ']';
+                if (!ok) return false;
+            }
+            return true;
+        }
+        return false;
     }
 
     private synchronized void srvResolve() {
@@ -183,11 +214,15 @@ public class Server implements Parcelable {
             mResolvedPort = mPort;
             return;
         }
-        // skip also IP addresses and Tor Onion Services (a pseudo-TLD)
-        if (InetAddresses.isInetAddress(mHost)
-                || mHost.endsWith(".onion")) {
+        // skip also IP addresses
+        if (isIpLiteral(mHost)) {
             mResolvedHost = mHost;
             mResolvedPort = Constants.DEFAULT_PORT;
+            return;
+        }
+        // Never block the Android UI main thread on network DNS SRV queries (prevents ANR)
+        if (isOnMainThread()) {
+            Log.w(TAG, "Skipping blocking SRV lookup on main thread for " + mHost + "; using fallback until background resolve completes");
             return;
         }
         // set to our fallback values in case of no SRV or resolve fail
@@ -214,7 +249,6 @@ public class Server implements Parcelable {
                             Log.d(TAG, "resolved " + lookup + " SRV: " + srv.toString());
                             srvHost.set(srv.target.toString());
                             srvPort.set(srv.port);
-                            // TODO SRV just picking the first record.
                             return;
                         }
                     } catch (IOException | IllegalArgumentException e) {
@@ -223,11 +257,15 @@ public class Server implements Parcelable {
                         Log.d(TAG, "exception in srvResolve: " + e);
                     }
                 }
-            });
+            }, "HumlaSrvResolve");
+            t.setDaemon(true);
             t.start();
-            t.join();
-        }
-        catch (Exception e) {
+            t.join(SRV_RESOLVE_TIMEOUT_MS);
+            if (t.isAlive()) {
+                t.interrupt();
+                Log.w(TAG, "SRV lookup timed out after " + SRV_RESOLVE_TIMEOUT_MS + "ms for " + mHost);
+            }
+        } catch (Exception e) {
             Log.d(TAG, "resolveSRV() " + e);
         }
         mResolvedHost = srvHost.get();

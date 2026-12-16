@@ -105,6 +105,32 @@ public class PacketBuffer {
         return block;
     }
 
+    /**
+     * Reads {@code size} bytes directly into an existing destination array without allocating.
+     */
+    public void readBytes(byte[] dst, int offset, int size) {
+        if (size > mBuffer.remaining()) {
+            throw new BufferUnderflowException();
+        }
+        mBuffer.get(dst, offset, size);
+    }
+
+    /**
+     * Copies {@code size} bytes from the current position into {@code dst} without allocating.
+     */
+    public void copyTo(ByteBuffer dst, int size) {
+        if (size > mBuffer.remaining()) {
+            throw new BufferUnderflowException();
+        }
+        int savedLimit = mBuffer.limit();
+        mBuffer.limit(mBuffer.position() + size);
+        try {
+            dst.put(mBuffer);
+        } finally {
+            mBuffer.limit(savedLimit);
+        }
+    }
+
     public boolean readBool() {
         return ((int) readLong() > 0);
     }
@@ -114,10 +140,15 @@ public class PacketBuffer {
             throw new BufferUnderflowException();
         }
 
-        final long i = next() | next() << 8 | next() << 16 | next() << 24 |
-                next() << 32 | next() << 40 | next() << 48 |
-                next() << 56;
-        return i;
+        final long i = ((long) next())
+                | ((long) next() << 8)
+                | ((long) next() << 16)
+                | ((long) next() << 24)
+                | ((long) next() << 32)
+                | ((long) next() << 40)
+                | ((long) next() << 48)
+                | ((long) next() << 56);
+        return Double.longBitsToDouble(i);
     }
 
     public float readFloat() {
@@ -141,11 +172,11 @@ public class PacketBuffer {
             final int tmp = (int) (v & 0xFC);
             switch (tmp) {
                 case 0xF0:
-                    i = next() << 24 | next() << 16 | next() << 8 | next();
+                    i = ((long) next() << 24) | ((long) next() << 16) | ((long) next() << 8) | ((long) next());
                     break;
                 case 0xF4:
-                    i = next() << 56 | next() << 48 | next() << 40 | next() << 32 |
-                            next() << 24 | next() << 16 | next() << 8 | next();
+                    i = ((long) next() << 56) | ((long) next() << 48) | ((long) next() << 40) | ((long) next() << 32)
+                            | ((long) next() << 24) | ((long) next() << 16) | ((long) next() << 8) | ((long) next());
                     break;
                 case 0xF8:
                     i = readLong();
@@ -168,6 +199,10 @@ public class PacketBuffer {
 
     public void rewind() {
         mBuffer.rewind();
+    }
+
+    public void clear() {
+        mBuffer.clear();
     }
 
     public void writeBool(boolean b) {
@@ -199,8 +234,8 @@ public class PacketBuffer {
     public void writeLong(long value) {
         long i = value;
 
-        if (((i & 0x8000000000000000L) > 0) && (~i < 0x100000000L)) {
-            // Signed number.
+        if (i < 0 && (~i) < 0x100000000L) {
+            // Signed negative number whose bitwise complement fits in 32 bits.
             i = ~i;
             if (i <= 0x3) {
                 // Shortcase for -1 to -4
@@ -211,25 +246,25 @@ public class PacketBuffer {
             }
         }
 
-        if (i < 0x80) {
+        if (i >= 0 && i < 0x80) {
             // Need top bit clear
             append(i);
-        } else if (i < 0x4000) {
+        } else if (i >= 0 && i < 0x4000) {
             // Need top two bits clear
             append((i >> 8) | 0x80);
             append(i & 0xFF);
-        } else if (i < 0x200000) {
+        } else if (i >= 0 && i < 0x200000) {
             // Need top three bits clear
             append((i >> 16) | 0xC0);
             append((i >> 8) & 0xFF);
             append(i & 0xFF);
-        } else if (i < 0x10000000) {
+        } else if (i >= 0 && i < 0x10000000) {
             // Need top four bits clear
             append((i >> 24) | 0xE0);
             append((i >> 16) & 0xFF);
             append((i >> 8) & 0xFF);
             append(i & 0xFF);
-        } else if (i < 0x100000000L) {
+        } else if (i >= 0 && i < 0x100000000L) {
             // It's a full 32-bit integer.
             append(0xF0);
             append((i >> 24) & 0xFF);

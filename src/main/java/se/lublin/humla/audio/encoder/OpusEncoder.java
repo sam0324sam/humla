@@ -17,20 +17,17 @@
 
 package se.lublin.humla.audio.encoder;
 
-import com.googlecode.javacpp.IntPointer;
-import com.googlecode.javacpp.Pointer;
-
 import java.nio.BufferOverflowException;
 import java.nio.BufferUnderflowException;
 import java.util.Arrays;
 
-import se.lublin.humla.audio.javacpp.Opus;
+import se.lublin.humla.audio.NativeAudio;
 import se.lublin.humla.exception.NativeAudioException;
 import se.lublin.humla.net.PacketBuffer;
 
 /**
-* Created by andrew on 08/12/14.
-*/
+ * Created by andrew on 08/12/14.
+ */
 public class OpusEncoder implements IEncoder {
     private final byte[] mBuffer;
     private final short[] mAudioBuffer;
@@ -42,7 +39,7 @@ public class OpusEncoder implements IEncoder {
     private int mEncodedLength;
     private boolean mTerminated;
 
-    private Pointer mState;
+    private long mHandle;
 
     public OpusEncoder(int sampleRate, int channels, int frameSize, int framesPerPacket,
                        int bitrate, int maxBufferSize) throws NativeAudioException {
@@ -54,12 +51,22 @@ public class OpusEncoder implements IEncoder {
         mEncodedLength = 0;
         mTerminated = false;
 
-        IntPointer error = new IntPointer(1);
-        error.put(0);
-        mState = Opus.opus_encoder_create(sampleRate, channels, Opus.OPUS_APPLICATION_VOIP, error);
-        if(error.get() < 0) throw new NativeAudioException("Opus encoder initialization failed with error: "+error.get());
-        Opus.opus_encoder_ctl(mState, Opus.OPUS_SET_VBR_REQUEST, 0);
-        Opus.opus_encoder_ctl(mState, Opus.OPUS_SET_BITRATE_REQUEST, bitrate);
+        int[] error = new int[1];
+        mHandle = NativeAudio.opusEncoderCreate(sampleRate, channels, NativeAudio.OPUS_APPLICATION_VOIP, error);
+        if (mHandle == 0L || error[0] < 0) {
+            if (mHandle != 0L) {
+                NativeAudio.opusEncoderDestroy(mHandle);
+                mHandle = 0L;
+            }
+            throw new NativeAudioException("Opus encoder initialization failed with error: " + error[0]);
+        }
+        NativeAudio.opusEncoderCtlSetInt(mHandle, NativeAudio.OPUS_SET_VBR_REQUEST, 0);
+        NativeAudio.opusEncoderCtlSetInt(mHandle, NativeAudio.OPUS_SET_BITRATE_REQUEST, bitrate);
+        // Tuned for low-end ARM (msm8909go) PoC voice transmission: lower CPU load + packet-loss resilience
+        NativeAudio.opusEncoderCtlSetInt(mHandle, NativeAudio.OPUS_SET_COMPLEXITY_REQUEST, 4);
+        NativeAudio.opusEncoderCtlSetInt(mHandle, NativeAudio.OPUS_SET_SIGNAL_REQUEST, NativeAudio.OPUS_SIGNAL_VOICE);
+        NativeAudio.opusEncoderCtlSetInt(mHandle, NativeAudio.OPUS_SET_INBAND_FEC_REQUEST, 1);
+        NativeAudio.opusEncoderCtlSetInt(mHandle, NativeAudio.OPUS_SET_PACKET_LOSS_PERC_REQUEST, 5);
     }
 
     @Override
@@ -70,7 +77,7 @@ public class OpusEncoder implements IEncoder {
 
         if (inputSize != mFrameSize) {
             throw new IllegalArgumentException("This Opus encoder implementation requires a " +
-                                                       "constant frame size.");
+                    "constant frame size.");
         }
 
         mTerminated = false;
@@ -86,13 +93,14 @@ public class OpusEncoder implements IEncoder {
     private int encode() throws NativeAudioException {
         if (mBufferedFrames < mFramesPerPacket) {
             // If encoding is done before enough frames are buffered, fill rest of packet.
-            Arrays.fill(mAudioBuffer, mFrameSize * mBufferedFrames, mAudioBuffer.length, (short)0);
+            Arrays.fill(mAudioBuffer, mFrameSize * mBufferedFrames, mAudioBuffer.length, (short) 0);
             mBufferedFrames = mFramesPerPacket;
         }
-        int result = Opus.opus_encode(mState, mAudioBuffer, mFrameSize * mBufferedFrames,
-                                             mBuffer, mBuffer.length);
-        if(result < 0) throw new NativeAudioException("Opus encoding failed with error: "
-                                                              + result);
+        int result = NativeAudio.opusEncode(mHandle, mAudioBuffer, mFrameSize * mBufferedFrames,
+                mBuffer, mBuffer.length);
+        if (result < 0) {
+            throw new NativeAudioException("Opus encoding failed with error: " + result);
+        }
         mEncodedLength = result;
         return result;
     }
@@ -114,8 +122,9 @@ public class OpusEncoder implements IEncoder {
         }
 
         int size = mEncodedLength;
-        if(mTerminated)
+        if (mTerminated) {
             size |= 1 << 13;
+        }
         packetBuffer.writeLong(size);
         packetBuffer.append(mBuffer, mEncodedLength);
 
@@ -127,20 +136,22 @@ public class OpusEncoder implements IEncoder {
     @Override
     public void terminate() throws NativeAudioException {
         mTerminated = true;
-        if (mBufferedFrames > 0 && !isReady()) {
-            // Perform encode operation on remaining audio if available.
+        if (!isReady()) {
+            // Encode remaining audio (or a zero-padded tail packet if mBufferedFrames == 0)
+            // so the receiver always gets the Opus terminator bit and ends immediately.
             encode();
         }
     }
 
     public int getBitrate() {
-        IntPointer ptr = new IntPointer(1);
-        Opus.opus_encoder_ctl(mState, Opus.OPUS_GET_BITRATE_REQUEST, ptr);
-        return ptr.get();
+        return NativeAudio.opusEncoderCtlGetInt(mHandle, NativeAudio.OPUS_GET_BITRATE_REQUEST);
     }
 
     @Override
     public void destroy() {
-        Opus.opus_encoder_destroy(mState);
+        if (mHandle != 0L) {
+            NativeAudio.opusEncoderDestroy(mHandle);
+            mHandle = 0L;
+        }
     }
 }

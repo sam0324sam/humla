@@ -38,18 +38,27 @@ public class BluetoothScoReceiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(Context context, Intent intent) {
+        if (isInitialStickyBroadcast()) {
+            return;
+        }
         AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
         int audioState = intent.getIntExtra(AudioManager.EXTRA_SCO_AUDIO_STATE, AudioManager.SCO_AUDIO_STATE_ERROR);
         switch (audioState) {
             case AudioManager.SCO_AUDIO_STATE_CONNECTED:
-                mBluetoothScoOn = true;
-                mListener.onBluetoothScoConnected();
+                if (!mBluetoothScoOn) {
+                    mBluetoothScoOn = true;
+                    mListener.onBluetoothScoConnected();
+                }
                 break;
             case AudioManager.SCO_AUDIO_STATE_DISCONNECTED:
             case AudioManager.SCO_AUDIO_STATE_ERROR:
-                am.stopBluetoothSco();
-                mBluetoothScoOn = false;
-                mListener.onBluetoothScoDisconnected();
+                if (am != null) {
+                    am.stopBluetoothSco();
+                }
+                if (mBluetoothScoOn) {
+                    mBluetoothScoOn = false;
+                    mListener.onBluetoothScoDisconnected();
+                }
                 break;
         }
     }

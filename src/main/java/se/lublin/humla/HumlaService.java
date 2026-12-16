@@ -18,13 +18,17 @@
 package se.lublin.humla;
 
 import android.app.Service;
-import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.media.AudioManager;
 import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.NetworkInfo;
+import android.net.NetworkRequest;
+import android.net.wifi.WifiManager;
 import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
@@ -35,7 +39,6 @@ import android.util.Log;
 
 import org.minidns.dnsserverlookup.android21.AndroidUsingLinkProperties;
 
-import java.security.Security;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
@@ -46,11 +49,11 @@ import se.lublin.humla.audio.inputmode.ActivityInputMode;
 import se.lublin.humla.audio.inputmode.ContinuousInputMode;
 import se.lublin.humla.audio.inputmode.IInputMode;
 import se.lublin.humla.audio.inputmode.ToggleInputMode;
-import se.lublin.humla.audio.javacpp.CELT7;
 import se.lublin.humla.exception.AudioException;
 import se.lublin.humla.exception.NotConnectedException;
 import se.lublin.humla.exception.NotSynchronizedException;
 import se.lublin.humla.model.Channel;
+import se.lublin.humla.model.HumlaCoreMetrics;
 import se.lublin.humla.model.IChannel;
 import se.lublin.humla.model.IUser;
 import se.lublin.humla.model.Message;
@@ -70,16 +73,12 @@ import se.lublin.humla.util.HumlaCallbacks;
 import se.lublin.humla.util.HumlaDisconnectedException;
 import se.lublin.humla.util.HumlaException;
 import se.lublin.humla.util.HumlaLogger;
+import se.lublin.humla.util.LastChannelPolicy;
 import se.lublin.humla.util.IHumlaObserver;
 import se.lublin.humla.util.VoiceTargetMode;
 
 public class HumlaService extends Service implements IHumlaService, IHumlaSession, HumlaConnection.HumlaConnectionListener, HumlaLogger, BluetoothScoReceiver.Listener {
     private static final String TAG = HumlaService.class.getName();
-
-    static {
-        // Use Spongy Castle for crypto implementation so we can create and manage PKCS #12 (.p12) certificates.
-        Security.insertProviderAt(new org.spongycastle.jce.provider.BouncyCastleProvider(), 1);
-    }
 
     /**
      * An action to immediately connect to a given Mumble server.
@@ -127,8 +126,10 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
     private byte[] mCertificate;
     private String mCertificatePassword;
     private boolean mUseOpus;
+    private boolean mForceTcpPref;
     private boolean mForceTcp;
     private boolean mUseTor;
+    private boolean mHalfDuplexPref;
     private String mClientName;
     private List<String> mAccessTokens;
     private String mTrustStore;
@@ -143,51 +144,147 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
     private WhisperTargetList mWhisperTargetList;
 
     private PowerManager.WakeLock mWakeLock;
+    private WifiManager.WifiLock mWifiLock;
+    private WifiManager.WifiLock mVoiceWifiLock;
+    private volatile boolean mLocalTalking = false;
+    private static final long VOICE_WIFI_BOOST_HOLD_MS = 5000L;
     private Handler mHandler;
     private HumlaCallbacks mCallbacks;
 
-    private HumlaConnection mConnection;
-    private ConnectionState mConnectionState;
-    private ModelHandler mModelHandler;
-    private AudioHandler mAudioHandler;
+    private volatile HumlaConnection mConnection;
+    private volatile ConnectionState mConnectionState;
+    private volatile ModelHandler mModelHandler;
+    private volatile AudioHandler mAudioHandler;
     private BluetoothScoReceiver mBluetoothReceiver;
 
     private ActivityInputMode mActivityInputMode;
     private ToggleInputMode mToggleInputMode;
     private ContinuousInputMode mContinuousInputMode;
 
-    private boolean mReconnecting;
+    private static final int INITIAL_RECONNECT_DELAY = 3000;
+    private static final int MAX_RECONNECT_DELAY = 60000;
+    private int mReconnectDelay = INITIAL_RECONNECT_DELAY;
+    /** Channel an auto-join is about to enter; other channels are not saved until it runs. */
+    private volatile int mPendingAutoJoinChannel = LastChannelPolicy.NONE;
+    /** Bumped per auto-join and on disconnect so a stale delayed join does nothing. */
+    private volatile int mAutoJoinGeneration = 0;
+    private volatile boolean mReconnecting;
+    private ConnectivityManager.NetworkCallback mNetworkCallback;
+    private Network mActiveNetwork;
 
-    /**
-     * Listen for connectivity changes in the reconnection state, and reconnect accordingly.
-     */
-    private final BroadcastReceiver mConnectivityReceiver = new BroadcastReceiver() {
+    private final Runnable mReleaseVoiceWifiBoostRunnable = new Runnable() {
         @Override
-        public void onReceive(Context context, Intent intent) {
-            if (!mReconnecting) {
-                try {
-                    unregisterReceiver(this);
-                } catch (IllegalArgumentException e) {
-                    Log.e(TAG, "Error unregistering connectivity receiver: " + e.getMessage());
-                }
+        public void run() {
+            if (mLocalTalking || (mAudioHandler != null && mAudioHandler.isAudioOutputActive())) {
+                mHandler.postDelayed(this, 2000L);
                 return;
             }
-
-            ConnectivityManager cm = (ConnectivityManager) context.getSystemService(CONNECTIVITY_SERVICE);
-            NetworkInfo info = cm.getActiveNetworkInfo();
-            if (info != null && info.isConnected()) {
-                Log.v(TAG, "Connectivity restored, attempting reconnect.");
-                connect();
-            }
+            releaseVoiceWifiBoostNow();
         }
     };
+
+    private void acquireVoiceWifiBoost() {
+        if (mHandler != null) {
+            mHandler.removeCallbacks(mReleaseVoiceWifiBoostRunnable);
+        }
+        if (mVoiceWifiLock != null && !mVoiceWifiLock.isHeld()) {
+            try {
+                mVoiceWifiLock.acquire();
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to acquire VoiceWifiLock", e);
+            }
+        }
+    }
+
+    private void scheduleVoiceWifiBoostRelease() {
+        if (mHandler != null && mVoiceWifiLock != null && mVoiceWifiLock.isHeld()) {
+            mHandler.removeCallbacks(mReleaseVoiceWifiBoostRunnable);
+            mHandler.postDelayed(mReleaseVoiceWifiBoostRunnable, VOICE_WIFI_BOOST_HOLD_MS);
+        }
+    }
+
+    private void releaseVoiceWifiBoostNow() {
+        if (mHandler != null) {
+            mHandler.removeCallbacks(mReleaseVoiceWifiBoostRunnable);
+        }
+        if (mVoiceWifiLock != null && mVoiceWifiLock.isHeld()) {
+            try {
+                mVoiceWifiLock.release();
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to release VoiceWifiLock", e);
+            }
+        }
+    }
+
+    private final Runnable mReconnectRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!mAutoReconnect) {
+                return;
+            }
+            if (mConnectionState == ConnectionState.CONNECTED || mConnectionState == ConnectionState.CONNECTING) {
+                return;
+            }
+            if (!isNetworkAvailable()) {
+                Log.i(TAG, "Watchdog paused: network is offline, waiting for NetworkCallback.");
+                return;
+            }
+            Log.i(TAG, "Watchdog triggered: attempting auto-reconnect...");
+            connect();
+        }
+    };
+
+    private int resolveOptimalPingIntervalSeconds() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                    if (caps != null
+                            && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            && !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                        return HumlaConnection.PING_INTERVAL_WIFI_SECONDS;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return HumlaConnection.PING_INTERVAL_CELLULAR_SECONDS;
+    }
+
+    private void updateActiveConnectionPingInterval() {
+        HumlaConnection conn = mConnection;
+        if (conn != null) {
+            conn.setPingIntervalSeconds(resolveOptimalPingIntervalSeconds());
+        }
+    }
+
+    private boolean isNetworkAvailable() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Network active = cm.getActiveNetwork();
+                if (active == null) return false;
+                NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            } else {
+                NetworkInfo info = cm.getActiveNetworkInfo();
+                return info != null && info.isConnected();
+            }
+        } catch (Exception e) {
+            return true;
+        }
+    }
 
     private final AudioHandler.AudioEncodeListener mAudioInputListener =
             new AudioHandler.AudioEncodeListener() {
                 @Override
                 public void onAudioEncoded(byte[] data, int length) {
-                    if(mConnection != null && mConnection.isSynchronized()) {
-                        mConnection.sendUDPMessage(data, length, false);
+                    final HumlaConnection conn = mConnection;
+                    if (conn != null && conn.isSynchronized()) {
+                        conn.sendUDPMessage(data, length, false);
                     }
                 }
 
@@ -197,37 +294,49 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
                         @Override
                         public void run() {
                             try {
-                                // If the server session is inactive, ignore this message.
-                                // It's likely that this is leftover from a terminated connection.
-                                if (!isSynchronized())
-                                    return;
-
-                                if (mModelHandler == null || mConnection == null) {
+                                if (!isSynchronized()) {
                                     return;
                                 }
-                                final User currentUser = mModelHandler.getUser(mConnection.getSession());
+                                final ModelHandler modelHandler = mModelHandler;
+                                final HumlaConnection conn = mConnection;
+                                if (modelHandler == null || conn == null) {
+                                    return;
+                                }
+                                final User currentUser = modelHandler.getUser(conn.getSession());
                                 if (currentUser == null) return;
 
                                 currentUser.setTalkState(talking ? TalkState.TALKING : TalkState.PASSIVE);
+                                mLocalTalking = talking;
+                                if (talking) {
+                                    acquireVoiceWifiBoost();
+                                } else {
+                                    scheduleVoiceWifiBoostRelease();
+                                }
                                 mCallbacks.onUserTalkStateUpdated(currentUser);
                             } catch (NotSynchronizedException e) {
-                                e.printStackTrace();
+                                Log.w(TAG, "Ignoring talking state update while not synchronized", e);
                             }
                         }
                     });
                 }
             };
 
-    private AudioOutput.AudioOutputListener mAudioOutputListener = new AudioOutput.AudioOutputListener() {
+    private final AudioOutput.AudioOutputListener mAudioOutputListener = new AudioOutput.AudioOutputListener() {
         @Override
         public void onUserTalkStateUpdated(final User user) {
+            if (user != null && user.getTalkState() != TalkState.PASSIVE) {
+                acquireVoiceWifiBoost();
+            } else {
+                scheduleVoiceWifiBoostRelease();
+            }
             mCallbacks.onUserTalkStateUpdated(user);
         }
 
         @Override
         public User getUser(int session) {
-            if (mModelHandler != null) {
-                return mModelHandler.getUser(session);
+            final ModelHandler modelHandler = mModelHandler;
+            if (modelHandler != null) {
+                return modelHandler.getUser(session);
             }
             return null;
         }
@@ -241,13 +350,13 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
                 try {
                     configureExtras(extras);
                 } catch (AudioException e) {
-                    throw new RuntimeException("Attempted to initialize audio in onStartCommand erroneously.");
+                    Log.w(TAG, "Audio reconfiguration failed in onStartCommand: " + e.getMessage(), e);
+                    onConnectionWarning(e.getMessage());
                 }
             }
 
             if (ACTION_CONNECT.equals(intent.getAction())) {
                 if (extras == null || !extras.containsKey(EXTRAS_SERVER)) {
-                    // Ensure that we have been provided all required attributes.```
                     throw new RuntimeException(ACTION_CONNECT + " requires a server provided in extras.");
                 }
                 connect();
@@ -262,6 +371,22 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
         super.onCreate();
         PowerManager powerManager = (PowerManager) getSystemService(POWER_SERVICE);
         mWakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Humla:HumlaService");
+        mWakeLock.setReferenceCounted(false);
+        try {
+            WifiManager wifiManager = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wifiManager != null) {
+                // Use WIFI_MODE_FULL instead of WIFI_MODE_FULL_HIGH_PERF to allow 802.11 PSM DTIM sleep
+                // while keeping the Wi-Fi link active during screen-off standby (~30-60mA savings).
+                mWifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL, "Humla:WifiLock");
+                mWifiLock.setReferenceCounted(false);
+                // Secondary lock acquired only during active voice TX/RX (+5s tail) to eliminate
+                // 100-300ms 802.11 PSM DTIM jitter without affecting overnight standby power.
+                mVoiceWifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "Humla:VoiceWifiLock");
+                mVoiceWifiLock.setReferenceCounted(false);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to create WifiLock", e);
+        }
         mHandler = new Handler(getMainLooper());
         mCallbacks = new HumlaCallbacks();
         mAudioBuilder = new AudioHandler.Builder()
@@ -273,21 +398,139 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
         mBluetoothReceiver = new BluetoothScoReceiver(this, this);
         registerReceiver(mBluetoothReceiver, new IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED));
         mToggleInputMode = new ToggleInputMode();
-        mActivityInputMode = new ActivityInputMode(0); // FIXME: reasonable default
+        mActivityInputMode = new ActivityInputMode(0);
         mContinuousInputMode = new ContinuousInputMode();
         mWhisperTargetList = new WhisperTargetList();
 
         // initialize minidns dns lookup mechanisms
         AndroidUsingLinkProperties.setup(this);
+
+        // Register NetworkCallback to trigger reconnection or rapid network-switch probe on main thread
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    mActiveNetwork = cm.getActiveNetwork();
+                }
+                mNetworkCallback = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(final Network network) {
+                        mHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                Log.i(TAG, "NetworkCallback: System reported Internet network is available");
+                                updateActiveConnectionPingInterval();
+                                if (mConnectionState == ConnectionState.CONNECTED) {
+                                    if (mActiveNetwork != null && !mActiveNetwork.equals(network)) {
+                                        Log.i(TAG, "Underlying network switched while CONNECTED; triggering rapid ping probe");
+                                        mActiveNetwork = network;
+                                        HumlaConnection conn = mConnection;
+                                        if (conn != null) {
+                                            conn.triggerNetworkProbe();
+                                        }
+                                    } else {
+                                        mActiveNetwork = network;
+                                    }
+                                } else {
+                                    mActiveNetwork = network;
+                                    if (mAutoReconnect && mConnectionState != ConnectionState.CONNECTING) {
+                                        Log.i(TAG, "Network restored. Resetting backoff and triggering immediate reconnect!");
+                                        mReconnectDelay = INITIAL_RECONNECT_DELAY;
+                                        mHandler.removeCallbacks(mReconnectRunnable);
+                                        mHandler.post(mReconnectRunnable);
+                                    }
+                                }
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onCapabilitiesChanged(final Network network, final NetworkCapabilities networkCapabilities) {
+                        mHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                updateActiveConnectionPingInterval();
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onLost(final Network network) {
+                        mHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (!isNetworkAvailable()) {
+                                    Log.i(TAG, "NetworkCallback: No active internet network, pausing reconnect timer.");
+                                    mActiveNetwork = null;
+                                    mHandler.removeCallbacks(mReconnectRunnable);
+                                } else {
+                                    updateActiveConnectionPingInterval();
+                                }
+                            }
+                        });
+                    }
+                };
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    cm.registerDefaultNetworkCallback(mNetworkCallback);
+                } else {
+                    NetworkRequest request = new NetworkRequest.Builder()
+                            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            .build();
+                    cm.registerNetworkCallback(request, mNetworkCallback);
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to register NetworkCallback", e);
+        }
     }
 
     @Override
     public void onDestroy() {
         super.onDestroy();
+        cancelPendingReconnect(true);
+        mHandler.removeCallbacksAndMessages(null);
+
+        HumlaConnection conn = mConnection;
+        mConnection = null;
+        if (conn != null) {
+            conn.detachListener();
+            conn.disconnect();
+        }
+        AudioHandler audio = mAudioHandler;
+        mAudioHandler = null;
+        if (audio != null) {
+            audio.shutdown();
+        }
+        mModelHandler = null;
+        mConnectionState = ConnectionState.DISCONNECTED;
+
+        if (mNetworkCallback != null) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    cm.unregisterNetworkCallback(mNetworkCallback);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to unregister NetworkCallback", e);
+            }
+            mNetworkCallback = null;
+        }
         try {
             unregisterReceiver(mBluetoothReceiver);
         } catch (IllegalArgumentException e) {
             Log.e(TAG, "Error unregistering bluetooth receiver: " + e.getMessage());
+        }
+        if (mWakeLock != null && mWakeLock.isHeld()) {
+            mWakeLock.release();
+        }
+        mLocalTalking = false;
+        releaseVoiceWifiBoostNow();
+        if (mWifiLock != null && mWifiLock.isHeld()) {
+            try {
+                mWifiLock.release();
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to release WifiLock on destroy", e);
+            }
         }
     }
 
@@ -297,12 +540,25 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
 
     protected void connect() {
         try {
-            setReconnecting(false);
+            // Stop pending reconnect callbacks without wiping exponential backoff delay;
+            // delay is reset only upon successful synchronization, network restoration, or user cancel.
+            cancelPendingReconnect(false);
+            if (mConnection != null) {
+                mConnection.detachListener();
+                mConnection.disconnect();
+                mConnection = null;
+            }
+            if (mAudioHandler != null) {
+                mAudioHandler.shutdown();
+                mAudioHandler = null;
+            }
+            mModelHandler = null;
             mConnectionState = ConnectionState.DISCONNECTED;
             mVoiceTargetId = 0;
             mWhisperTargetList.clear();
 
             mConnection = new HumlaConnection(this);
+            mConnection.setPingIntervalSeconds(resolveOptimalPingIntervalSeconds());
             mConnection.setForceTCP(mForceTcp);
             mConnection.setUseTor(mUseTor);
             mConnection.setKeys(mCertificate, mCertificatePassword);
@@ -316,9 +572,11 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
 
             mCallbacks.onConnecting();
 
-            mConnection.connect(mServer.getSrvHost(), mServer.getSrvPort());
+            mConnection.connect(mServer);
         } catch (HumlaException e) {
-            e.printStackTrace();
+            Log.e(TAG, "Synchronous connect failed: " + e.getMessage(), e);
+            mConnectionState = ConnectionState.CONNECTION_LOST;
+            setReconnecting(mAutoReconnect);
             mCallbacks.onDisconnected(e);
         }
     }
@@ -353,10 +611,8 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
         final Mumble.Authenticate.Builder auth = Mumble.Authenticate.newBuilder();
         auth.setUsername(mServer.getUsername());
         auth.setPassword(mServer.getPassword());
-        auth.addCeltVersions(CELT7.getBitstreamVersion());
-        // FIXME: resolve issues with CELT 11 robot voices.
-//            auth.addCeltVersions(Constants.CELT_11_VERSION);
-        auth.setOpus(mUseOpus);
+        // Modern Opus-only walkie-talkie client (legacy CELT7/11 codecs removed)
+        auth.setOpus(true);
         auth.addAllTokens(mAccessTokens);
 
         mConnection.sendTCPMessage(version.build(), HumlaTCPMessageType.Version);
@@ -379,7 +635,16 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
         mConnectionState = ConnectionState.CONNECTED;
 
         Log.v(TAG, "Connected");
-        mWakeLock.acquire();
+        if (mWakeLock != null && !mWakeLock.isHeld()) {
+            mWakeLock.acquire();
+        }
+        if (mWifiLock != null && !mWifiLock.isHeld()) {
+            try {
+                mWifiLock.acquire();
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to acquire WifiLock", e);
+            }
+        }
 
         try {
             mAudioHandler = mAudioBuilder.initialize(
@@ -396,6 +661,13 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
         }
 
         mCallbacks.onConnected();
+
+        // Reset reconnect delay on successful connection
+        mReconnectDelay = INITIAL_RECONNECT_DELAY;
+        setReconnecting(false);
+
+        // Auto-join previously remembered channel (Anysecu Walkie-Talkie feature)
+        autoJoinLastChannel();
     }
 
     @Override
@@ -405,19 +677,35 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
 
     @Override
     public void onConnectionDisconnected(HumlaException e) {
+        mAutoJoinGeneration++;
+        mPendingAutoJoinChannel = LastChannelPolicy.NONE;
         if (e != null) {
-            Log.e(TAG, "Error: " + e.getMessage() + " (reason: " + e.getReason().name() + ")");
+            Log.e(TAG, "Connection lost: " + e.getMessage() + " (reason: " + e.getReason().name() + ")");
             mConnectionState = ConnectionState.CONNECTION_LOST;
 
-            setReconnecting(mAutoReconnect
-                    && e.getReason() == HumlaException.HumlaDisconnectReason.CONNECTION_ERROR);
+            // Do not hammer reconnect loop when waiting for user approval of an untrusted TLS cert
+            if (e.getReason() == HumlaException.HumlaDisconnectReason.TLS_HANDSHAKE_FAILED) {
+                setReconnecting(false);
+            } else {
+                setReconnecting(mAutoReconnect);
+            }
         } else {
-            Log.v(TAG, "Disconnected");
+            Log.v(TAG, "Disconnected cleanly by user action");
             mConnectionState = ConnectionState.DISCONNECTED;
+            setReconnecting(false);
         }
 
-        if(mWakeLock.isHeld()) {
+        if (mWakeLock.isHeld()) {
             mWakeLock.release();
+        }
+        mLocalTalking = false;
+        releaseVoiceWifiBoostNow();
+        if (mWifiLock != null && mWifiLock.isHeld()) {
+            try {
+                mWifiLock.release();
+            } catch (Exception ex) {
+                Log.w(TAG, "Failed to release WifiLock", ex);
+            }
         }
 
         if (mAudioHandler != null) {
@@ -457,40 +745,30 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
         mCallbacks.onLogError(message);
     }
 
-    public void setReconnecting(boolean reconnecting) {
-        if (mReconnecting == reconnecting)
-            return;
+    private void cancelPendingReconnect(boolean resetDelay) {
+        mReconnecting = false;
+        mHandler.removeCallbacks(mReconnectRunnable);
+        if (resetDelay) {
+            mReconnectDelay = INITIAL_RECONNECT_DELAY;
+        }
+    }
 
+    public void setReconnecting(boolean reconnecting) {
         mReconnecting = reconnecting;
-        if (reconnecting) {
-            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
-            NetworkInfo info = cm.getActiveNetworkInfo();
-            if (info != null && info.isConnected()) {
-                Log.v(TAG, "Connection lost due to non-connectivity issue. Start reconnect polling.");
-                Handler mainHandler = new Handler();
-                mainHandler.postDelayed(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (mReconnecting) connect();
-                    }
-                }, mAutoReconnectDelay);
+        mHandler.removeCallbacks(mReconnectRunnable);
+
+        if (reconnecting && mAutoReconnect) {
+            if (!isNetworkAvailable()) {
+                Log.i(TAG, "Watchdog: Network offline; deferring reconnect until network returns.");
             } else {
-                // In the event that we've lost connectivity, don't poll. Wait until network
-                // returns before we resume connection attempts.
-                Log.v(TAG, "Connection lost due to connectivity issue. Waiting until network returns.");
-                try {
-                    registerReceiver(mConnectivityReceiver,
-                            new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION));
-                } catch (IllegalArgumentException e) {
-                    Log.e(TAG, "Error registering connectivity receiver: " + e.getMessage());
-                }
+                int delay = mReconnectDelay;
+                Log.i(TAG, "Watchdog: Scheduling reconnect attempt in " + delay + " ms (exponential backoff)");
+                mHandler.postDelayed(mReconnectRunnable, delay);
+                // Exponential backoff up to 60s
+                mReconnectDelay = Math.min(mReconnectDelay * 2, MAX_RECONNECT_DELAY);
             }
         } else {
-            try {
-                unregisterReceiver(mConnectivityReceiver);
-            } catch (IllegalArgumentException e) {
-                Log.e(TAG, "Error unregistering connectivity receiver: " + e.getMessage());
-            }
+            cancelPendingReconnect(true);
         }
     }
 
@@ -572,6 +850,8 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
                     throw new IllegalArgumentException();
             }
             mAudioBuilder.setInputMode(inputMode);
+            mAudioBuilder.setHalfDuplexEnabled(
+                    mTransmitMode == Constants.TRANSMIT_PUSH_TO_TALK && mHalfDuplexPref);
         }
         if (extras.containsKey(EXTRAS_INPUT_RATE)) {
             mAudioBuilder.setInputSampleRate(extras.getInt(EXTRAS_INPUT_RATE));
@@ -585,11 +865,12 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
         }
         if (extras.containsKey(EXTRAS_USE_TOR)) {
             mUseTor = extras.getBoolean(EXTRAS_USE_TOR);
-            mForceTcp |= mUseTor; // Tor requires TCP connections to work- if it's on, force TCP.
+            mForceTcp = mForceTcpPref || mUseTor;
             reconnectNeeded = true;
         }
         if (extras.containsKey(EXTRAS_FORCE_TCP)) {
-            mForceTcp |= extras.getBoolean(EXTRAS_FORCE_TCP);
+            mForceTcpPref = extras.getBoolean(EXTRAS_FORCE_TCP);
+            mForceTcp = mForceTcpPref || mUseTor;
             reconnectNeeded = true;
         }
         if (extras.containsKey(EXTRAS_CLIENT_NAME)) {
@@ -624,9 +905,9 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
             reconnectNeeded = true;
         }
         if (extras.containsKey(EXTRAS_HALF_DUPLEX)) {
+            mHalfDuplexPref = extras.getBoolean(EXTRAS_HALF_DUPLEX);
             mAudioBuilder.setHalfDuplexEnabled(
-                    extras.getInt(EXTRAS_TRANSMIT_MODE) == Constants.TRANSMIT_PUSH_TO_TALK
-                            && extras.getBoolean(EXTRAS_HALF_DUPLEX));
+                    mTransmitMode == Constants.TRANSMIT_PUSH_TO_TALK && mHalfDuplexPref);
         }
         if (extras.containsKey(EXTRAS_LOCAL_MUTE_HISTORY)) {
             mLocalMuteHistory = extras.getIntegerArrayList(EXTRAS_LOCAL_MUTE_HISTORY);
@@ -776,6 +1057,15 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
     }
 
     @Override
+    public HumlaCoreMetrics getCoreMetricsSnapshot() {
+        HumlaConnection connection = mConnection;
+        if (connection == null) {
+            return HumlaCoreMetrics.EMPTY;
+        }
+        return connection.getCoreMetricsSnapshot(mAudioHandler);
+    }
+
+    @Override
     public int getMaxBandwidth() {
         try {
             return getConnection().getMaxBandwidth();
@@ -786,11 +1076,11 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
 
     @Override
     public int getCurrentBandwidth() {
-        try {
-            return getAudioHandler().getCurrentBandwidth();
-        } catch (NotSynchronizedException e) {
-            throw new IllegalStateException(e);
+        AudioHandler handler = mAudioHandler;
+        if (handler == null) {
+            return -1;
         }
+        return handler.getCurrentBandwidth();
     }
 
     @Override
@@ -938,6 +1228,16 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
         mToggleInputMode.setTalkingOn(talking);
     }
 
+    /**
+     * Checks if AudioHandler is currently playing or actively receiving audio.
+     */
+    public boolean isAudioOutputActive() {
+        if (mAudioHandler != null) {
+            return mAudioHandler.isAudioOutputActive();
+        }
+        return false;
+    }
+
     @Override
     public void joinChannel(int channel) {
         moveUserToChannel(getSessionId(), channel);
@@ -949,6 +1249,66 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
         usb.setSession(session);
         usb.setChannelId(channel);
         getConnection().sendTCPMessage(usb.build(), HumlaTCPMessageType.UserState);
+
+        try {
+            if (session == getSessionId() && channel >= 0) {
+                saveLastChannel(channel);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String getLastChannelPrefKey() {
+        if (mServer != null) {
+            return "last_chan_" + mServer.getHost() + "_" + mServer.getPort();
+        }
+        return "last_chan_default";
+    }
+
+    public void saveLastChannel(int channelId) {
+        if (LastChannelPolicy.shouldSave(channelId, mPendingAutoJoinChannel)) {
+            try {
+                SharedPreferences prefs = getSharedPreferences("humla_channels", MODE_PRIVATE);
+                prefs.edit().putInt(getLastChannelPrefKey(), channelId).apply();
+                Log.i(TAG, "Saved last active channel ID: " + channelId + " for server: " + getLastChannelPrefKey());
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to save last channel", e);
+            }
+        }
+    }
+
+    public int getLastSavedChannel() {
+        try {
+            SharedPreferences prefs = getSharedPreferences("humla_channels", MODE_PRIVATE);
+            return prefs.getInt(getLastChannelPrefKey(), -1);
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    private void autoJoinLastChannel() {
+        final int lastChannel = getLastSavedChannel();
+        if (lastChannel >= 0) {
+            final int generation = ++mAutoJoinGeneration;
+            mPendingAutoJoinChannel = lastChannel;
+            mHandler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (generation != mAutoJoinGeneration) {
+                        return; // disconnected or superseded by a newer connection
+                    }
+                    mPendingAutoJoinChannel = LastChannelPolicy.NONE;
+                    if (isSynchronized()) {
+                        Log.i(TAG, "Auto-joining remembered channel ID: " + lastChannel);
+                        try {
+                            joinChannel(lastChannel);
+                        } catch (Exception e) {
+                            Log.w(TAG, "Error auto-joining channel " + lastChannel, e);
+                        }
+                    }
+                }
+            }, 600);
+        }
     }
 
     @Override
@@ -1074,6 +1434,19 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
     }
 
     @Override
+    public void setChannelDescription(int channel, String description) {
+        try {
+            if (!isSynchronized() || getConnection() == null) return;
+            Mumble.ChannelState.Builder csb = Mumble.ChannelState.newBuilder();
+            csb.setChannelId(channel);
+            csb.setDescription(description);
+            getConnection().sendTCPMessage(csb.build(), HumlaTCPMessageType.ChannelState);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed setting channel description for " + channel + ": " + e.getMessage());
+        }
+    }
+
+    @Override
     public void setPrioritySpeaker(int session, boolean priority) {
         Mumble.UserState.Builder usb = Mumble.UserState.newBuilder();
         usb.setSession(session);
@@ -1171,7 +1544,10 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
             throw new IllegalArgumentException("Target ID must be at most 5 bits.");
         }
         mVoiceTargetId = targetId;
-        mAudioHandler.setVoiceTargetId(targetId);
+        AudioHandler handler = mAudioHandler;
+        if (handler != null) {
+            handler.setVoiceTargetId(targetId);
+        }
         mCallbacks.onVoiceTargetChanged(VoiceTargetMode.fromId(targetId));
     }
 

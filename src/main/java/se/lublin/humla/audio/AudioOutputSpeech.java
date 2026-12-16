@@ -17,7 +17,7 @@
 
 package se.lublin.humla.audio;
 
-import com.googlecode.javacpp.IntPointer;
+import android.util.Log;
 
 import java.nio.BufferOverflowException;
 import java.nio.BufferUnderflowException;
@@ -26,11 +26,9 @@ import java.util.Arrays;
 import java.util.Queue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
-import se.lublin.humla.audio.javacpp.CELT11;
-import se.lublin.humla.audio.javacpp.CELT7;
-import se.lublin.humla.audio.javacpp.Opus;
-import se.lublin.humla.audio.javacpp.Speex;
 import se.lublin.humla.exception.NativeAudioException;
 import se.lublin.humla.model.TalkState;
 import se.lublin.humla.model.User;
@@ -42,17 +40,20 @@ import se.lublin.humla.protocol.AudioHandler;
  * Created by andrew on 16/07/13.
  */
 public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
+    private static final String TAG = "AudioOutputSpeech";
 
     interface TalkStateListener {
-        public void onTalkStateUpdated(int session, TalkState state);
+        void onTalkStateUpdated(int session, TalkState state);
     }
 
     private IDecoder mDecoder;
-    private Speex.JitterBuffer mJitterBuffer;
+    private long mJitterHandle;
     private final Object mJitterLock = new Object();
+    private final Object mDecoderLock = new Object();
+    private final AtomicBoolean mDestroyed = new AtomicBoolean(false);
 
-    private User mUser;
-    private HumlaUDPMessageType mCodec;
+    private final User mUser;
+    private final HumlaUDPMessageType mCodec;
     private int mAudioBufferSize = AudioHandler.FRAME_SIZE;
     private int mRequestedSamples; // Number of samples requested
 
@@ -61,71 +62,117 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
     private float[] mOut;
     private float[] mFadeOut;
     private float[] mFadeIn;
-    private Queue<ByteBuffer> mFrames = new ConcurrentLinkedQueue<ByteBuffer>();
+    private final Queue<ByteBuffer> mFrames = new ConcurrentLinkedQueue<>();
     private int mMissCount = 0;
     private boolean mHasTerminator = false;
     private boolean mLastAlive = true;
     private int mBufferFilled, mLastConsume = 0;
     private int ucFlags;
-    private IntPointer avail = new IntPointer(1);
+    private byte[] mPutBuffer = new byte[4096];
+    private final byte[] mGetBuffer = new byte[4096];
+    private final int[] mGetMeta = new int[2];
+    private byte[] mOpusHeaderScratch = new byte[1024];
+    private TalkState mLastReportedTalkState = null;
 
-    private TalkStateListener mTalkStateListener;
+    // Lightweight RX quality counters (logged once on destroy to distinguish network vs mic issues)
+    private int mPutPackets = 0;
+    private int mExpectedNextSeq = -1;
+    private int mLostFrames = 0;
+    private int mMaxSeqGap = 0;
+    private int mOkPackets = 0;
+    private int mMissTicks = 0;
+    private int mMaxConsecMiss = 0;
+    private boolean mEndedByTerminator = false;
+
+    private final TalkStateListener mTalkStateListener;
+    private final AtomicLong mJitterMissingFrames;
+    private final AtomicLong mOpusDecodeAvgUs;
 
     public AudioOutputSpeech(User user, HumlaUDPMessageType codec, int requestedSamples, TalkStateListener listener) throws NativeAudioException {
+        this(user, codec, requestedSamples, listener, null, null);
+    }
+
+    public AudioOutputSpeech(User user, HumlaUDPMessageType codec, int requestedSamples,
+                             TalkStateListener listener,
+                             AtomicLong jitterMissingFrames,
+                             AtomicLong opusDecodeAvgUs) throws NativeAudioException {
         // TODO: consider implementing resampling if some Android devices not support 48kHz?
         mUser = user;
         mCodec = codec;
         mRequestedSamples = requestedSamples;
         mTalkStateListener = listener;
+        mJitterMissingFrames = jitterMissingFrames;
+        mOpusDecodeAvgUs = opusDecodeAvgUs;
         switch (codec) {
             case UDPVoiceOpus:
                 mAudioBufferSize *= 12;
-                mDecoder = new Opus.OpusDecoder(AudioHandler.SAMPLE_RATE, 1);
-                break;
-            case UDPVoiceCELTBeta:
-                mDecoder = new CELT11.CELT11Decoder(AudioHandler.SAMPLE_RATE, 1);
-                break;
-            case UDPVoiceCELTAlpha:
-                mDecoder = new CELT7.CELT7Decoder(AudioHandler.SAMPLE_RATE, AudioHandler.FRAME_SIZE, 1);
+                mDecoder = new NativeAudio.OpusDecoder(AudioHandler.SAMPLE_RATE, 1);
                 break;
             case UDPVoiceSpeex:
-                mDecoder = new Speex.SpeexDecoder();
+                mDecoder = new NativeAudio.SpeexDecoder();
                 break;
+            default:
+                throw new NativeAudioException("Unsupported legacy codec (Opus-only build): " + codec);
         }
 
-        mBuffer = new float[mAudioBufferSize*2]; // Make initial buffer size larger so we can save performance by not resizing at runtime.
+        mBuffer = new float[mAudioBufferSize * 2]; // Make initial buffer size larger so we can save performance by not resizing at runtime.
         mOut = new float[mAudioBufferSize];
         mFadeIn = new float[AudioHandler.FRAME_SIZE];
         mFadeOut = new float[AudioHandler.FRAME_SIZE];
 
         // Sine function to represent fade in/out. Period is FRAME_SIZE.
-        float mul = (float)(Math.PI / (2.0 * (float) AudioHandler.FRAME_SIZE));
-        for (int i = 0; i < AudioHandler.FRAME_SIZE; i++)
-            mFadeIn[i] = mFadeOut[AudioHandler.FRAME_SIZE-i-1] = (float) Math.sin((float) i * mul);
+        float mul = (float) (Math.PI / (2.0 * (float) AudioHandler.FRAME_SIZE));
+        for (int i = 0; i < AudioHandler.FRAME_SIZE; i++) {
+            mFadeIn[i] = mFadeOut[AudioHandler.FRAME_SIZE - i - 1] = (float) Math.sin((float) i * mul);
+        }
 
-        mJitterBuffer = new Speex.JitterBuffer(AudioHandler.FRAME_SIZE);
-        IntPointer margin = new IntPointer(1);
-        margin.put(10 * AudioHandler.FRAME_SIZE);
-        mJitterBuffer.control(Speex.JitterBuffer.JITTER_BUFFER_SET_MARGIN, margin);
+        mJitterHandle = NativeAudio.jitterBufferCreate(AudioHandler.FRAME_SIZE);
+        if (mJitterHandle == 0L) {
+            mDecoder.destroy();
+            mDecoder = null;
+            throw new NativeAudioException("Failed to initialize Speex jitter buffer");
+        }
+        // Balanced walkie-talkie jitter margin: 70ms (7 x 10ms frames) absorbs Wi-Fi PSM / 4G jitter
+        // bursts without premature frame-skipping while staying 30ms leaner than upstream 100ms.
+        NativeAudio.jitterBufferCtlSetInt(
+                mJitterHandle, NativeAudio.JITTER_BUFFER_SET_MARGIN, 7 * AudioHandler.FRAME_SIZE);
+    }
+
+    public boolean isDestroyed() {
+        return mDestroyed.get();
     }
 
     public void addFrameToBuffer(PacketBuffer pb, byte flags, int seq) {
-        if(pb.capacity() < 2)
+        if (mDestroyed.get() || pb == null || pb.capacity() < 2) {
             return;
+        }
 
         synchronized (mJitterLock) {
+            if (mDestroyed.get() || mJitterHandle == 0L) {
+                return;
+            }
             try {
                 int samples = 0;
                 if (mCodec == HumlaUDPMessageType.UDPVoiceOpus) {
                     long header = pb.readLong();
                     int size = (int) (header & ((1 << 13) - 1));
 
-                    if (size > 0) {
-                        byte[] data = pb.dataBlock(size);
-                        if (data.length != size) return;
+                    if (size > 0 && size <= pb.left()) {
+                        if (size > mOpusHeaderScratch.length) {
+                            mOpusHeaderScratch = new byte[size];
+                        }
+                        pb.readBytes(mOpusHeaderScratch, 0, size);
 
-                        int frames = Opus.opus_packet_get_nb_frames(data, size);
-                        samples = frames * Opus.opus_packet_get_samples_per_frame(data, AudioHandler.SAMPLE_RATE);
+                        int frames = NativeAudio.opusPacketGetNbFrames(mOpusHeaderScratch, size);
+                        if (frames <= 0) {
+                            return;
+                        }
+                        int spf = NativeAudio.opusPacketGetSamplesPerFrame(
+                                mOpusHeaderScratch, AudioHandler.SAMPLE_RATE);
+                        if (spf <= 0) {
+                            return;
+                        }
+                        samples = frames * spf;
                     } else {
                         return;
                     }
@@ -144,57 +191,93 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                 pb.rewind();
 
                 int size = pb.left();
-                byte[] data = pb.dataBlock(size);
-                Speex.JitterBufferPacket packet = new Speex.JitterBufferPacket(data, size, AudioHandler.FRAME_SIZE * seq, samples, 0, flags);
-                synchronized (mJitterLock) {
-                    mJitterBuffer.put(packet);
+                if (size <= 0) {
+                    return;
                 }
-            } catch (BufferOverflowException e) {
-                e.printStackTrace();
+                mPutPackets++;
+                int framesInPacket = Math.max(1, samples / AudioHandler.FRAME_SIZE);
+                if (mExpectedNextSeq >= 0 && seq > mExpectedNextSeq) {
+                    int gap = seq - mExpectedNextSeq;
+                    mLostFrames += gap;
+                    if (gap > mMaxSeqGap) {
+                        mMaxSeqGap = gap;
+                    }
+                }
+                if (seq + framesInPacket > mExpectedNextSeq) {
+                    mExpectedNextSeq = seq + framesInPacket;
+                }
+                if (size > mPutBuffer.length) {
+                    mPutBuffer = new byte[size];
+                }
+                pb.readBytes(mPutBuffer, 0, size);
+
+                NativeAudio.jitterBufferPut(
+                        mJitterHandle,
+                        mPutBuffer,
+                        0,
+                        size,
+                        AudioHandler.FRAME_SIZE * seq,
+                        samples,
+                        0,
+                        flags & 0xFF);
+            } catch (BufferOverflowException | BufferUnderflowException e) {
+                Log.w(TAG, "Malformed voice packet dropped for user " + mUser.getName(), e);
             }
         }
     }
 
     @Override
     public Result call() throws Exception {
+        if (mDestroyed.get()) {
+            return new Result(this, false, mBuffer, 0);
+        }
+
         if (mBufferFilled - mLastConsume > 0) {
             // Shift over the remaining unconsumed data in the buffer.
             System.arraycopy(mBuffer, mLastConsume, mBuffer, 0, mBufferFilled - mLastConsume);
         }
         mBufferFilled -= mLastConsume;
+        if (mBufferFilled < 0) {
+            mBufferFilled = 0;
+        }
 
         mLastConsume = mRequestedSamples;
 
-        if(mBufferFilled >= mRequestedSamples)
+        if (mBufferFilled >= mRequestedSamples) {
             return new Result(this, mLastAlive, mBuffer, mBufferFilled);
+        }
 
         boolean nextAlive = mLastAlive;
 
-        while(mBufferFilled < mRequestedSamples) {
+        while (mBufferFilled < mRequestedSamples) {
+            if (mDestroyed.get()) {
+                return new Result(this, false, mBuffer, 0);
+            }
+
             int decodedSamples = AudioHandler.FRAME_SIZE;
             resizeBuffer(mBufferFilled + mAudioBufferSize);
 
-            if(!mLastAlive)
+            if (!mLastAlive) {
                 Arrays.fill(mOut, 0);
-            else {
-                avail.put(0);
-
+            } else {
                 int ts;
+                float availPackets;
                 synchronized (mJitterLock) {
-                    ts = mJitterBuffer.getPointerTimestamp();
-                    mJitterBuffer.control(Speex.JitterBuffer.JITTER_BUFFER_GET_AVAILABLE_COUNT, avail);
+                    if (mDestroyed.get() || mJitterHandle == 0L) {
+                        return new Result(this, false, mBuffer, 0);
+                    }
+                    ts = NativeAudio.jitterBufferGetPointerTimestamp(mJitterHandle);
+                    int availCount = NativeAudio.jitterBufferCtlGetInt(
+                            mJitterHandle, NativeAudio.JITTER_BUFFER_GET_AVAILABLE_COUNT);
+                    availPackets = (float) Math.max(0, availCount);
                 }
-                float availPackets = (float) avail.get();
 
-                // This bit of code here will make sure that we have enough packets in the jitter
-                // buffer before we even begin decoding, based on the average # of packets available.
-                // It's useful in preventing a metallic 'twang' when the user starts talking,
-                // caused by buffer underrun. The official Mumble project uses the same technique.
-                if(ts == 0) {
+                // Ensure enough packets are buffered before starting decoding to prevent metallic 'twang'
+                if (ts == 0) {
                     int want = (int) Math.ceil(mUser.getAverageAvailable());
                     if (availPackets < want) {
                         mMissCount++;
-                        if(mMissCount < 20) {
+                        if (mMissCount < 20) {
                             Arrays.fill(mOut, 0);
                             System.arraycopy(mOut, 0, mBuffer, mBufferFilled, decodedSamples);
                             mBufferFilled += decodedSamples;
@@ -203,83 +286,125 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                     }
                 }
 
-                if(mFrames.isEmpty()) {
-                    ByteBuffer packet = ByteBuffer.allocateDirect(4096);
-                    Speex.JitterBufferPacket jbp = new Speex.JitterBufferPacket(packet, 4096, 0, 0, 0, 0);
+                if (mFrames.isEmpty()) {
                     int result;
+                    int packetLength = 0;
+                    int packetUserData = 0;
 
                     synchronized (mJitterLock) {
-                        result = mJitterBuffer.get(jbp, null);
+                        if (mDestroyed.get() || mJitterHandle == 0L) {
+                            return new Result(this, false, mBuffer, 0);
+                        }
+                        mGetMeta[0] = 0;
+                        mGetMeta[1] = 0;
+                        result = NativeAudio.jitterBufferGet(
+                                mJitterHandle, mGetBuffer, mGetBuffer.length, AudioHandler.FRAME_SIZE, mGetMeta);
+                        if (result == NativeAudio.JITTER_BUFFER_OK) {
+                            packetLength = mGetMeta[0];
+                            packetUserData = mGetMeta[1];
+                        } else {
+                            NativeAudio.jitterBufferUpdateDelay(mJitterHandle);
+                        }
                     }
 
-                    if(result == Speex.JitterBuffer.JITTER_BUFFER_OK) {
-                        packet.limit(jbp.getLength());
-                        PacketBuffer pb = new PacketBuffer(packet);
+                    if (result == NativeAudio.JITTER_BUFFER_OK) {
+                        if (packetLength >= 0 && packetLength <= mGetBuffer.length) {
+                            PacketBuffer pb = new PacketBuffer(mGetBuffer, packetLength);
 
-                        mMissCount = 0;
-                        ucFlags = jbp.getUserData();
+                            mOkPackets++;
+                            mMissCount = 0;
+                            ucFlags = packetUserData;
 
-                        mHasTerminator = false;
-                        try {
-                            if (mCodec == HumlaUDPMessageType.UDPVoiceOpus) {
-                                long header = pb.readLong();
-                                int size = (int) (header & ((1 << 13) - 1));
-                                mHasTerminator = (header & (1 << 13)) > 0;
+                            mHasTerminator = false;
+                            try {
+                                if (mCodec == HumlaUDPMessageType.UDPVoiceOpus) {
+                                    long header = pb.readLong();
+                                    int size = (int) (header & ((1 << 13) - 1));
+                                    mHasTerminator = (header & (1 << 13)) > 0;
 
-                                ByteBuffer audioData = pb.bufferBlock(size);
-                                mFrames.add(audioData);
-                            } else {
-                                int header;
-                                do {
-                                    header = pb.next();
-                                    int size = header & 0x7f;
-                                    if (header > 0) {
-                                        mFrames.add(pb.bufferBlock(size));
-                                    } else {
-                                        mHasTerminator = true;
-                                    }
-                                } while ((header & 0x80) > 0);
+                                    ByteBuffer audioData = pb.bufferBlock(size);
+                                    mFrames.add(audioData);
+                                } else {
+                                    int header;
+                                    do {
+                                        header = pb.next();
+                                        int size = header & 0x7f;
+                                        if (header > 0) {
+                                            mFrames.add(pb.bufferBlock(size));
+                                        } else {
+                                            mHasTerminator = true;
+                                        }
+                                    } while ((header & 0x80) > 0);
+                                }
+                            } catch (BufferOverflowException | BufferUnderflowException e) {
+                                Log.w(TAG, "Failed parsing jitter buffer packet", e);
                             }
-                        } catch (BufferOverflowException e) {
-                            e.printStackTrace();
-                        } catch (BufferUnderflowException e) {
-                            e.printStackTrace();
+
+                            if (availPackets >= mUser.getAverageAvailable()) {
+                                mUser.setAverageAvailable(availPackets);
+                            } else {
+                                mUser.setAverageAvailable(mUser.getAverageAvailable() * 0.99f);
+                            }
                         }
-
-                        if(availPackets >= mUser.getAverageAvailable())
-                            mUser.setAverageAvailable(availPackets);
-                        else
-                            mUser.setAverageAvailable(mUser.getAverageAvailable() * 0.99f);
-
                     } else {
-                        synchronized (mJitterLock) {
-                            mJitterBuffer.updateDelay(jbp, null);
+                        if (mJitterMissingFrames != null) {
+                            mJitterMissingFrames.incrementAndGet();
                         }
-
                         mMissCount++;
-                        if(mMissCount > 10)
+                        mMissTicks++;
+                        if (mMissCount > mMaxConsecMiss) {
+                            mMaxConsecMiss = mMissCount;
+                        }
+                        // Tolerate up to 350ms transient Wi-Fi/4G jitter before tearing down the speech stream;
+                        // normal PTT releases include the Opus terminator bit and still end immediately.
+                        if (mMissCount > 35) {
                             nextAlive = false;
+                        }
                     }
                 }
 
                 try {
-                    if(!mFrames.isEmpty()) {
+                    long decodeStartNs = System.nanoTime();
+                    boolean decoded = false;
+                    if (!mFrames.isEmpty()) {
                         ByteBuffer data = mFrames.poll();
 
-                        decodedSamples = mDecoder.decodeFloat(data, data.limit(), mOut, mAudioBufferSize);
-
-                        if(mFrames.isEmpty())
-                            synchronized (mJitterLock) {
-                                mJitterBuffer.updateDelay(null, new IntPointer(1));
+                        synchronized (mDecoderLock) {
+                            if (mDestroyed.get() || mDecoder == null) {
+                                return new Result(this, false, mBuffer, 0);
                             }
+                            decodedSamples = mDecoder.decodeFloat(data, data.limit(), mOut, mAudioBufferSize);
+                            decoded = true;
+                        }
 
-                        if(mFrames.isEmpty() && mHasTerminator)
+                        if (mFrames.isEmpty()) {
+                            synchronized (mJitterLock) {
+                                if (mDestroyed.get() || mJitterHandle == 0L) {
+                                    return new Result(this, false, mBuffer, 0);
+                                }
+                                NativeAudio.jitterBufferUpdateDelay(mJitterHandle);
+                            }
+                        }
+
+                        if (mFrames.isEmpty() && mHasTerminator) {
+                            mEndedByTerminator = true;
                             nextAlive = false;
+                        }
                     } else {
-                        decodedSamples = mDecoder.decodeFloat(null, 0, mOut, AudioHandler.FRAME_SIZE);
+                        synchronized (mDecoderLock) {
+                            if (mDestroyed.get() || mDecoder == null) {
+                                return new Result(this, false, mBuffer, 0);
+                            }
+                            decodedSamples = mDecoder.decodeFloat(null, 0, mOut, AudioHandler.FRAME_SIZE);
+                            decoded = true;
+                        }
+                    }
+                    if (decoded && mOpusDecodeAvgUs != null) {
+                        long elapsedUs = (System.nanoTime() - decodeStartNs) / 1000L;
+                        updateEma(mOpusDecodeAvgUs, elapsedUs);
                     }
                 } catch (NativeAudioException e) {
-                    e.printStackTrace();
+                    Log.w(TAG, "Decode error for user " + mUser.getName(), e);
                     decodedSamples = AudioHandler.FRAME_SIZE;
                 }
 
@@ -294,8 +419,12 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                 }
 
                 synchronized (mJitterLock) {
-                    for(int i = decodedSamples / AudioHandler.FRAME_SIZE; i > 0; i--)
-                        mJitterBuffer.tick();
+                    if (mDestroyed.get() || mJitterHandle == 0L) {
+                        return new Result(this, false, mBuffer, 0);
+                    }
+                    for (int i = decodedSamples / AudioHandler.FRAME_SIZE; i > 0; i--) {
+                        NativeAudio.jitterBufferTick(mJitterHandle);
+                    }
                 }
             }
 
@@ -303,7 +432,9 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
             mBufferFilled += decodedSamples;
         }
 
-        if(!nextAlive) ucFlags = 0xFF;
+        if (!nextAlive) {
+            ucFlags = 0xFF;
+        }
 
         TalkState talkState;
         switch (ucFlags) {
@@ -321,7 +452,10 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                 break;
         }
 
-        mTalkStateListener.onTalkStateUpdated(mUser.getSession(), talkState);
+        if (talkState != mLastReportedTalkState) {
+            mLastReportedTalkState = talkState;
+            mTalkStateListener.onTalkStateUpdated(mUser.getSession(), talkState);
+        }
 
         boolean tmp = mLastAlive;
         mLastAlive = nextAlive;
@@ -329,10 +463,15 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
         return new Result(this, tmp, mBuffer, mRequestedSamples);
     }
 
+    private static void updateEma(AtomicLong avg, long sampleUs) {
+        long prev = avg.get();
+        long next = prev == 0L ? sampleUs : ((prev * 7L + sampleUs) / 8L);
+        avg.lazySet(next);
+    }
+
     private void resizeBuffer(int newSize) {
-        if(newSize > mBuffer.length) {
-            float[] newBuffer = Arrays.copyOf(mBuffer, newSize);
-            mBuffer = newBuffer;
+        if (newSize > mBuffer.length) {
+            mBuffer = Arrays.copyOf(mBuffer, newSize);
         }
     }
 
@@ -358,26 +497,47 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
 
     /**
      * Cleans up all JNI refs linked to this instance.
-     * This MUST be called eventually, otherwise we get memory leaks!
+     * Thread-safe and idempotent.
      */
     public void destroy() {
-        if(mDecoder != null) mDecoder.destroy();
-        mJitterBuffer.destroy();
+        if (!mDestroyed.compareAndSet(false, true)) {
+            return;
+        }
+        Log.i(TAG, "RX stats [" + (mUser != null ? mUser.getName() : "?") + "]: "
+                + "put=" + mPutPackets
+                + " ok=" + mOkPackets
+                + " missTicks=" + mMissTicks
+                + " maxConsecMiss=" + mMaxConsecMiss + "(" + (mMaxConsecMiss * 10) + "ms)"
+                + " lostFrames=" + mLostFrames
+                + " maxSeqGap=" + mMaxSeqGap + "(" + (mMaxSeqGap * 10) + "ms)"
+                + " end=" + (mEndedByTerminator ? "terminator" : "timeout"));
+        synchronized (mDecoderLock) {
+            if (mDecoder != null) {
+                mDecoder.destroy();
+                mDecoder = null;
+            }
+        }
+        synchronized (mJitterLock) {
+            if (mJitterHandle != 0L) {
+                NativeAudio.jitterBufferDestroy(mJitterHandle);
+                mJitterHandle = 0L;
+            }
+        }
     }
 
     /**
      * The outcome of a decoding pass.
      */
     protected static class Result implements IAudioMixerSource<float[]> {
-        private AudioOutputSpeech mSpeechOutput;
-        private boolean mAlive;
-        private float[] mSamples;
-        private int mNumSamples;
+        private final AudioOutputSpeech mSpeechOutput;
+        private final boolean mAlive;
+        private final float[] mSamples;
+        private final int mNumSamples;
 
         private Result(AudioOutputSpeech speechOutput,
-                      boolean alive,
-                      float[] samples,
-                      int numSamples) {
+                       boolean alive,
+                       float[] samples,
+                       int numSamples) {
             mSpeechOutput = speechOutput;
             mAlive = alive;
             mSamples = samples;

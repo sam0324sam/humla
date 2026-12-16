@@ -23,64 +23,61 @@ import android.util.Log;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
- * Base class for TCP/UDP protocol implementations.
- * Provides a common threading model (single threaded queue for write)
- * Created by andrew on 25/03/14.
- * @deprecated This shouldn't be needed. Redundant inheritance with limited shared code.
+ * Base class for TCP protocol implementation.
+ * Provides a common threading model (single threaded queue for write).
  */
 public abstract class HumlaNetworkThread implements Runnable {
     private static final String TAG = HumlaNetworkThread.class.getName();
 
-    private ExecutorService mExecutor;
-    private ExecutorService mSendExecutor;
-    private ExecutorService mReceiveExecutor;
-    private Handler mMainHandler;
-    private boolean mInitialized;
+    private volatile ExecutorService mExecutor;
+    private volatile ExecutorService mSendExecutor;
+    private final Handler mMainHandler;
+    private volatile boolean mInitialized;
 
     public HumlaNetworkThread() {
         mMainHandler = new Handler(Looper.getMainLooper());
     }
 
-    protected void startThreads() {
+    protected synchronized void startThreads() {
         if (mInitialized) {
             throw new IllegalArgumentException("Threads already initialized.");
         }
         mExecutor = Executors.newSingleThreadExecutor();
         mSendExecutor = Executors.newSingleThreadExecutor();
-        mReceiveExecutor = Executors.newSingleThreadExecutor();
-        mExecutor.execute(this);
         mInitialized = true;
+        mExecutor.execute(this);
     }
 
-    protected void stopThreads() {
+    protected synchronized void stopThreads() {
         if (!mInitialized) {
-            // TODO? Used throw, like startThreads()
-            Log.e(TAG, "Error in stopThreads: Threads already shutdown");
             return;
         }
-        mSendExecutor.shutdown();
-        mReceiveExecutor.shutdownNow();
-        mExecutor.shutdownNow();
-        mSendExecutor = null;
-        mReceiveExecutor = null;
-        mExecutor = null;
         mInitialized = false;
+        ExecutorService sendExec = mSendExecutor;
+        ExecutorService exec = mExecutor;
+        mSendExecutor = null;
+        mExecutor = null;
+        if (sendExec != null) {
+            sendExec.shutdownNow();
+        }
+        if (exec != null) {
+            exec.shutdownNow();
+        }
     }
 
     protected void executeOnSendThread(Runnable r) {
-        if (mSendExecutor == null) {
+        ExecutorService sendExec = mSendExecutor;
+        if (sendExec == null || sendExec.isShutdown()) {
             return;
         }
-        mSendExecutor.execute(r);
-    }
-
-    protected void executeOnReceiveThread(Runnable r) {
-        if (mSendExecutor == null) {
-            return;
+        try {
+            sendExec.execute(r);
+        } catch (RejectedExecutionException e) {
+            Log.w(TAG, "Send task rejected during shutdown");
         }
-        mSendExecutor.execute(r);
     }
 
     protected void executeOnMainThread(Runnable r) {

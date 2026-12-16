@@ -19,6 +19,8 @@ package se.lublin.humla.model;
 
 import com.google.protobuf.ByteString;
 
+import java.util.Locale;
+
 public class User implements IUser, Comparable<User> {
 
     private int mSession;
@@ -45,8 +47,8 @@ public class User implements IUser, Comparable<User> {
     private TalkState mTalkState = TalkState.PASSIVE;
 
     // Local state
-    private boolean mLocalMuted;
-    private boolean mLocalIgnored;
+    private volatile boolean mLocalMuted;
+    private volatile boolean mLocalIgnored;
 
     /** The number of samples normally available from the user. */
     private float mAverageAvailable;
@@ -259,11 +261,13 @@ public class User implements IUser, Comparable<User> {
 
     @Override
     public int hashCode() {
-        return mId;
+        return mSession;
     }
 
     @Override
     public int compareTo(User another) {
-        return getName().toLowerCase().compareTo(another.getName().toLowerCase());
+        String nameA = getName() != null ? getName().toLowerCase(Locale.getDefault()) : "";
+        String nameB = another != null && another.getName() != null ? another.getName().toLowerCase(Locale.getDefault()) : "";
+        return nameA.compareTo(nameB);
     }
 }

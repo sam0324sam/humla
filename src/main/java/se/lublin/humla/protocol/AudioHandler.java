@@ -22,16 +22,18 @@ import android.media.AudioManager;
 import android.media.MediaRecorder;
 import android.util.Log;
 
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicLong;
+
 import se.lublin.humla.R;
 import se.lublin.humla.audio.AudioInput;
 import se.lublin.humla.audio.AudioOutput;
-import se.lublin.humla.audio.encoder.CELT11Encoder;
-import se.lublin.humla.audio.encoder.CELT7Encoder;
 import se.lublin.humla.audio.encoder.IEncoder;
 import se.lublin.humla.audio.encoder.OpusEncoder;
 import se.lublin.humla.audio.encoder.PreprocessingEncoder;
 import se.lublin.humla.audio.encoder.ResamplingEncoder;
 import se.lublin.humla.audio.inputmode.IInputMode;
+import se.lublin.humla.audio.inputmode.ToggleInputMode;
 import se.lublin.humla.exception.AudioException;
 import se.lublin.humla.exception.AudioInitializationException;
 import se.lublin.humla.exception.NativeAudioException;
@@ -56,7 +58,7 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
     private static final String TAG = AudioHandler.class.getName();
 
     public static final int SAMPLE_RATE = 48000;
-    public static final int FRAME_SIZE = SAMPLE_RATE/100;
+    public static final int FRAME_SIZE = SAMPLE_RATE / 100;
     public static final int MAX_BUFFER_SIZE = 960;
 
     private final Context mContext;
@@ -64,8 +66,8 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
     private final AudioManager mAudioManager;
     private final AudioInput mInput;
     private final AudioOutput mOutput;
-    private AudioOutput.AudioOutputListener mOutputListener;
-    private AudioEncodeListener mEncodeListener;
+    private final AudioOutput.AudioOutputListener mOutputListener;
+    private final AudioEncodeListener mEncodeListener;
 
     private int mSession;
     private HumlaUDPMessageType mCodec;
@@ -74,24 +76,36 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
 
     private final int mAudioStream;
     private final int mAudioSource;
-    private int mSampleRate;
+    private final int mSampleRate;
     private int mBitrate;
     private int mFramesPerPacket;
     private final IInputMode mInputMode;
     private final float mAmplitudeBoost;
 
-    private boolean mInitialized;
-    /** True if the user is muted on the server. */
-    private boolean mMuted;
+    private volatile boolean mInitialized;
+    /** Effective muted flag: true if server-muted, self-muted, or suppressed. */
+    private volatile boolean mMuted;
+    private boolean mServerMuted;
+    private boolean mSelfMuted;
+    private boolean mSuppressed;
     private boolean mBluetoothOn;
-    private boolean mHalfDuplex;
-    private boolean mPreprocessorEnabled;
-    private String mEchoCancellationMethod;
+    private volatile boolean mHalfDuplex;
+    private volatile boolean mHalfDuplexStreamMuted;
+    private final boolean mPreprocessorEnabled;
+    private final String mEchoCancellationMethod;
     /** The last observed talking state. False if muted, or the input mode is not active. */
     private boolean mTalking;
 
     private final Object mEncoderLock;
-    private byte mTargetId;
+    private final byte[] mSendPacketBuffer = new byte[1024];
+    private final PacketBuffer mSendPacket = new PacketBuffer(mSendPacketBuffer, mSendPacketBuffer.length);
+    private volatile byte mTargetId;
+
+    private final AtomicLong mOpusEncodeAvgUs = new AtomicLong(0);
+    // Drain AudioRecord for 400ms after PTT release (covers release tone without HAL invalidation
+    // or RecordThread ring-buffer overflow) before suspending hardware mic capture.
+    private static final long MIC_SUSPEND_DELAY_MS = 400L;
+    private long mIdleSinceMs = 0L;
 
     public AudioHandler(Context context, HumlaLogger logger, int audioStream, int audioSource,
                         int sampleRate, int targetBitrate, int targetFramesPerPacket,
@@ -121,11 +135,25 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
         mEncoderLock = new Object();
 
         int actualSource = audioSource;
-        if (echoCancellationMethod.equals("system") /* android.media.audiofx.AcousticEchoCanceler */) {
+        if ("system".equals(echoCancellationMethod)) {
             // Enforce MODE_IN_COMMUNICATION for AudioManager, some AECs won't function without this.
-            AudioManager audioManager = (AudioManager) mContext.getSystemService(Context.AUDIO_SERVICE);
-            audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+            if (mAudioManager != null) {
+                mAudioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                if (!mBluetoothOn) {
+                    mAudioManager.setSpeakerphoneOn(true);
+                }
+            }
             actualSource = MediaRecorder.AudioSource.VOICE_COMMUNICATION;
+        } else if (mAudioManager != null && !mBluetoothOn) {
+            // Proactively heal any lingering MODE_IN_COMMUNICATION / earpiece routing lock.
+            try {
+                mAudioManager.setSpeakerphoneOn(false);
+                if (mAudioManager.getMode() != AudioManager.MODE_NORMAL) {
+                    mAudioManager.setMode(AudioManager.MODE_NORMAL);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to restore MODE_NORMAL", e);
+            }
         }
         mAudioSource = actualSource;
 
@@ -138,12 +166,15 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
      * Will create both the input and output modules if they haven't been created yet.
      */
     public synchronized void initialize(User self, int maxBandwidth, HumlaUDPMessageType codec) throws AudioException {
-        if(mInitialized) return;
+        if (mInitialized) return;
         mSession = self.getSession();
 
         setMaxBandwidth(maxBandwidth);
         setCodec(codec);
-        setServerMuted(self.isMuted() || self.isLocalMuted() || self.isSuppressed());
+        mServerMuted = self.isMuted();
+        mSelfMuted = self.isSelfMuted();
+        mSuppressed = self.isSuppressed();
+        updateEffectiveMuted();
         startRecording();
         // Ensure that if a bluetooth SCO connection is active, we use the VOICE_CALL stream.
         // This is required by Android for compatibility with SCO.
@@ -152,11 +183,6 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
         mInitialized = true;
     }
 
-    /**
-     * Starts a recording AudioInput thread.
-     * @throws AudioException if the input thread failed to initialize, or if a thread was already
-     *                        recording.
-     */
     private void startRecording() throws AudioException {
         synchronized (mInput) {
             if (!mInput.isRecording()) {
@@ -167,26 +193,8 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
         }
     }
 
-    /**
-     * Stops the recording AudioInput thread.
-     * @throws AudioException if there was no thread recording.
-     */
-    private void stopRecording() throws AudioException {
-        synchronized (mInput) {
-            if (mInput.isRecording()) {
-                mInput.stopRecording();
-            } else {
-                throw new AudioException("Attempted to stop recording while not recording!");
-            }
-        }
-    }
-
-    /**
-     * Sets whether or not the server wants the client muted.
-     * @param muted Whether the user is muted on the server.
-     */
-    private void setServerMuted(boolean muted) throws AudioException {
-        mMuted = muted;
+    private void updateEffectiveMuted() {
+        mMuted = mServerMuted || mSelfMuted || mSuppressed;
     }
 
     /**
@@ -200,6 +208,16 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
     public boolean isPlaying() {
         synchronized (mOutput) {
             return mOutput.isPlaying();
+        }
+    }
+
+    /**
+     * Checks if AudioOutput is actively playing or receiving speech stream packets.
+     */
+    public boolean isAudioOutputActive() {
+        synchronized (mOutput) {
+            return mOutput.hasActiveSpeech() ||
+                    (android.os.SystemClock.elapsedRealtime() - mOutput.getLastVoicePacketTime() < 400);
         }
     }
 
@@ -226,24 +244,21 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
 
         IEncoder encoder;
         switch (codec) {
-            case UDPVoiceCELTAlpha:
-                encoder = new CELT7Encoder(SAMPLE_RATE, AudioHandler.FRAME_SIZE, 1,
-                        mFramesPerPacket, mBitrate, MAX_BUFFER_SIZE);
-                break;
-            case UDPVoiceCELTBeta:
-                encoder = new CELT11Encoder(SAMPLE_RATE, 1, mFramesPerPacket);
-                break;
             case UDPVoiceOpus:
                 encoder = new OpusEncoder(SAMPLE_RATE, 1, FRAME_SIZE, mFramesPerPacket, mBitrate,
                         MAX_BUFFER_SIZE);
                 break;
             default:
-                Log.w(TAG, "Unsupported codec, input disabled.");
+                Log.w(TAG, "Unsupported codec (" + codec + "), Opus-only client.");
                 return;
         }
 
         if (mPreprocessorEnabled) {
-            encoder = new PreprocessingEncoder(encoder, FRAME_SIZE, SAMPLE_RATE);
+            if (mInput.isHardwarePreprocessingActive()) {
+                Log.i(TAG, "Skipping software PreprocessingEncoder (hardware NS + AGC active).");
+            } else {
+                encoder = new PreprocessingEncoder(encoder, FRAME_SIZE, SAMPLE_RATE);
+            }
         }
 
         if (mInput.getSampleRate() != SAMPLE_RATE) {
@@ -267,6 +282,30 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
 
     public int getBitrate() {
         return mBitrate;
+    }
+
+    public long getAudioInputReadErrors() {
+        return mInput.getReadErrorCount();
+    }
+
+    public long getAudioTrackUnderrunCount() {
+        return mOutput.getAudioTrackUnderrunCount();
+    }
+
+    public long getAudioTrackWriteErrors() {
+        return mOutput.getAudioTrackWriteErrors();
+    }
+
+    public long getOpusEncodeAvgUs() {
+        return mOpusEncodeAvgUs.get();
+    }
+
+    public long getOpusDecodeAvgUs() {
+        return mOutput.getOpusDecodeAvgUs();
+    }
+
+    public long getJitterMissingFrames() {
+        return mOutput.getJitterMissingFrames();
     }
 
     /**
@@ -296,13 +335,12 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
         }
         bitrate = Math.max(8000, bitrate);
 
-        if (bitrate != mBitrate ||
-                framesPerPacket != mFramesPerPacket) {
+        if (bitrate != mBitrate || framesPerPacket != mFramesPerPacket) {
             mBitrate = bitrate;
             mFramesPerPacket = framesPerPacket;
 
             mLogger.logInfo(mContext.getString(R.string.audio_max_bandwidth,
-                    maxBandwidth/1000, maxBandwidth/1000, framesPerPacket * 10));
+                    maxBandwidth / 1000, bitrate / 1000, framesPerPacket * 10));
         }
     }
 
@@ -328,7 +366,7 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
     }
 
     /**
-     * Shuts down the audio handler, halting input and output.
+     * Shuts down the audio handler, halting input and output and restoring system audio mode.
      */
     public synchronized void shutdown() {
         synchronized (mInput) {
@@ -343,17 +381,33 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
                 mEncoder = null;
             }
         }
+        if (mAudioManager != null) {
+            if (mHalfDuplexStreamMuted) {
+                try {
+                    mAudioManager.setStreamMute(getAudioStream(), false);
+                } catch (Exception e) {
+                    Log.w(TAG, "Failed to restore half-duplex stream mute", e);
+                }
+                mHalfDuplexStreamMuted = false;
+            }
+            try {
+                mAudioManager.setSpeakerphoneOn(false);
+                mAudioManager.setMode(AudioManager.MODE_NORMAL);
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to restore AudioManager.MODE_NORMAL", e);
+            }
+        }
         mInitialized = false;
         mBluetoothOn = false;
 
         mEncodeListener.onTalkingStateChanged(false);
     }
 
-
     @Override
     public void messageCodecVersion(Mumble.CodecVersion msg) {
-        if (!mInitialized)
+        if (!mInitialized) {
             return; // Only listen to change events in this handler.
+        }
 
         HumlaUDPMessageType codec;
         if (msg.hasOpus() && msg.getOpus()) {
@@ -370,7 +424,7 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
                     setCodec(codec);
                 }
             } catch (NativeAudioException e) {
-                e.printStackTrace();
+                Log.w(TAG, "Failed switching codec to " + codec, e);
             }
         }
     }
@@ -380,31 +434,35 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
         try {
             setMaxBandwidth(msg.hasMaxBandwidth() ? msg.getMaxBandwidth() : -1);
         } catch (AudioException e) {
-            e.printStackTrace();
+            Log.w(TAG, "Failed setting max bandwidth", e);
         }
     }
 
     @Override
     public void messageUserState(Mumble.UserState msg) {
-        if (!mInitialized)
+        if (!mInitialized) {
             return; // We shouldn't initialize on UserState- wait for ServerSync.
+        }
 
-        // Stop audio input if the user is muted, and resume if the user has set talking enabled.
+        // Update individual mute flags so partial delta updates do not clobber other mute states.
         if (msg.hasSession() && msg.getSession() == mSession &&
                 (msg.hasMute() || msg.hasSelfMute() || msg.hasSuppress())) {
-            try {
-                setServerMuted(msg.getMute() || msg.getSelfMute() || msg.getSuppress());
-            } catch (AudioException e) {
-                e.printStackTrace();
+            if (msg.hasMute()) {
+                mServerMuted = msg.getMute();
             }
+            if (msg.hasSelfMute()) {
+                mSelfMuted = msg.getSelfMute();
+            }
+            if (msg.hasSuppress()) {
+                mSuppressed = msg.getSuppress();
+            }
+            updateEffectiveMuted();
         }
     }
 
     @Override
     public void messageVoiceData(byte[] data, HumlaUDPMessageType messageType) {
-        synchronized (mOutput) {
-            mOutput.queueVoiceData(data, messageType);
-        }
+        mOutput.queueVoiceData(data, messageType);
     }
 
     @Override
@@ -414,29 +472,37 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
 
         if (mTalking ^ talking) {
             mEncodeListener.onTalkingStateChanged(talking);
-            if (mHalfDuplex) {
+            if (mHalfDuplex && mAudioManager != null) {
                 mAudioManager.setStreamMute(getAudioStream(), talking);
+                mHalfDuplexStreamMuted = talking;
             }
 
             synchronized (mEncoderLock) {
                 // Terminate encoding when talking stops.
                 if (!talking && mEncoder != null) {
                     try {
+                        int beforeFrames = mEncoder.getBufferedFrames();
                         mEncoder.terminate();
+                        int paddedFrames = mEncoder.getBufferedFrames() - beforeFrames;
+                        if (paddedFrames > 0) {
+                            mFrameCounter += paddedFrames;
+                        }
                     } catch (NativeAudioException e) {
-                        e.printStackTrace();
+                        Log.w(TAG, "Encoder terminate failed", e);
                     }
                 }
             }
         }
 
         if (talking) {
+            mIdleSinceMs = 0L;
+            int expectedFrameSize = mInput.getFrameSize();
+            if (frameSize < expectedFrameSize) {
+                Arrays.fill(frame, frameSize, expectedFrameSize, (short) 0);
+            }
             // Boost/reduce amplitude based on user preference
-            // TODO: perhaps amplify to the largest value that does not result in clipping.
             if (mAmplitudeBoost != 1.0f) {
                 for (int i = 0; i < frameSize; i++) {
-                    // Java only guarantees the bounded preservation of sign in a narrowing
-                    // primitive conversion from float -> int, not float -> int -> short.
                     float val = frame[i] * mAmplitudeBoost;
                     if (val > Short.MAX_VALUE) {
                         val = Short.MAX_VALUE;
@@ -450,10 +516,16 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
             synchronized (mEncoderLock) {
                 if (mEncoder != null) {
                     try {
-                        mEncoder.encode(frame, frameSize);
+                        long startNs = System.nanoTime();
+                        int encoded = mEncoder.encode(frame, expectedFrameSize);
+                        if (encoded > 0) {
+                            long elapsedUs = (System.nanoTime() - startNs) / 1000L;
+                            long prev = mOpusEncodeAvgUs.get();
+                            mOpusEncodeAvgUs.lazySet(prev == 0L ? elapsedUs : ((prev * 7L + elapsedUs) / 8L));
+                        }
                         mFrameCounter++;
                     } catch (NativeAudioException e) {
-                        e.printStackTrace();
+                        Log.w(TAG, "Encoder encode failed", e);
                     }
                 }
             }
@@ -467,7 +539,26 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
 
         mTalking = talking;
         if (!talking) {
-            mInputMode.waitForInput();
+            if (mInputMode instanceof ToggleInputMode) {
+                ToggleInputMode toggle = (ToggleInputMode) mInputMode;
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (mIdleSinceMs == 0L) {
+                    mIdleSinceMs = now;
+                } else if (now - mIdleSinceMs >= MIC_SUSPEND_DELAY_MS) {
+                    mIdleSinceMs = 0L;
+                    if (mInput.isRecording()) {
+                        // Stop AudioRecord on the record thread itself (lock-free, zero deadlock)
+                        // after draining past the PTT release tone window.
+                        mInput.suspendHardwareCapture();
+                        toggle.waitForInput();
+                        if (mInput.isRecording() && toggle.isTalkingOn()) {
+                            mInput.resumeHardwareCapture();
+                        }
+                    }
+                }
+            } else {
+                mInputMode.waitForInput();
+            }
         }
     }
 
@@ -482,6 +573,7 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
 
     /**
      * Fetches the buffered audio from the current encoder and sends it to the server.
+     * Reuses mSendPacketBuffer and mSendPacket for zero-GC operation on the UDP fast path.
      */
     private void sendEncodedAudio() {
         int frames = mEncoder.getBufferedFrames();
@@ -490,18 +582,16 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
         flags |= mCodec.ordinal() << 5;
         flags |= mTargetId & 0x1F;
 
-        final byte[] packetBuffer = new byte[1024];
+        final byte[] packetBuffer = mSendPacketBuffer;
         packetBuffer[0] = (byte) (flags & 0xFF);
 
-        PacketBuffer ds = new PacketBuffer(packetBuffer, 1024);
-        ds.skip(1);
-        ds.writeLong(mFrameCounter - frames);
-        mEncoder.getEncodedData(ds);
-        int length = ds.size();
-        ds.rewind();
+        mSendPacket.clear();
+        mSendPacket.skip(1);
+        mSendPacket.writeLong(mFrameCounter - frames);
+        mEncoder.getEncodedData(mSendPacket);
+        int length = mSendPacket.size();
 
-        byte[] packet = ds.dataBlock(length);
-        mEncodeListener.onAudioEncoded(packet, length);
+        mEncodeListener.onAudioEncoded(packetBuffer, length);
     }
 
     public interface AudioEncodeListener {
@@ -595,7 +685,7 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
         }
 
         public Builder setTalkingListener(AudioOutput.AudioOutputListener talkingListener) {
-            mTalkingListener = talkingListener; // TODO: remove user dependency from AudioOutput
+            mTalkingListener = talkingListener;
             return this;
         }
 

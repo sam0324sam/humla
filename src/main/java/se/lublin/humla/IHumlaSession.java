@@ -2,6 +2,7 @@ package se.lublin.humla;
 
 import java.util.List;
 
+import se.lublin.humla.model.HumlaCoreMetrics;
 import se.lublin.humla.model.IChannel;
 import se.lublin.humla.model.IUser;
 import se.lublin.humla.model.Message;
@@ -17,14 +18,19 @@ import se.lublin.humla.util.VoiceTargetMode;
 
 public interface IHumlaSession {
     /**
-     * @return the latency in milliseconds for the TCP connection.
+     * @return the round-trip latency in microseconds (µs) for the TCP connection.
      */
     long getTCPLatency();
 
     /**
-     * @return the latency in milliseconds for the UDP connection.
+     * @return the round-trip latency in microseconds (µs) for the UDP connection.
      */
     long getUDPLatency();
+
+    /**
+     * @return an immutable snapshot of core network, crypto, and audio pipeline metrics.
+     */
+    HumlaCoreMetrics getCoreMetricsSnapshot();
 
     /**
      * @return the maximum bandwidth in bps for audio allowed by the server, or -1 if not set.
@@ -143,6 +149,8 @@ public interface IHumlaSession {
     Message sendChannelTextMessage(int channel, String message, boolean tree);
 
     void setUserComment(int session, String comment);
+
+    void setChannelDescription(int channel, String description);
 
     void setPrioritySpeaker(int session, boolean priority);
 
