@@ -436,6 +436,37 @@ public final class NativeAudio {
         }
     }
 
+    public static long aaudioOutputCreate(long rxHandle, int usage) {
+        if (!isAvailable() || rxHandle == 0L) {
+            return 0L;
+        }
+        return nativeAaudioOutputCreate(rxHandle, usage);
+    }
+
+    public static boolean aaudioOutputStart(long handle) {
+        return isAvailable() && handle != 0L && nativeAaudioOutputStart(handle);
+    }
+
+    public static void aaudioOutputStop(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeAaudioOutputStop(handle);
+        }
+    }
+
+    public static int aaudioOutputPollEvents(long handle, long timeoutMs,
+                                             int[] outTalkEvents, long[] outStats) {
+        if (!isAvailable() || handle == 0L) {
+            return Integer.MIN_VALUE;
+        }
+        return nativeAaudioOutputPollEvents(handle, timeoutMs, outTalkEvents, outStats);
+    }
+
+    public static void aaudioOutputDestroy(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeAaudioOutputDestroy(handle);
+        }
+    }
+
     private static byte[] extractDirectBytes(ByteBuffer input, int inputSize, byte[] scratch) {
         byte[] buf = scratch.length >= inputSize ? scratch : new byte[inputSize];
         int savedPos = input.position();
@@ -710,4 +741,11 @@ public final class NativeAudio {
     private static native int nativeUdpEnginePollEvent(long handle, byte[] outPingBytes, long timeoutMs);
     private static native void nativeUdpEngineGetStats(long handle, long[] outStats);
     private static native void nativeUdpEngineDisconnect(long handle);
+
+    private static native long nativeAaudioOutputCreate(long rxHandle, int usage);
+    private static native boolean nativeAaudioOutputStart(long handle);
+    private static native void nativeAaudioOutputStop(long handle);
+    private static native int nativeAaudioOutputPollEvents(long handle, long timeoutMs,
+                                                          int[] outTalkEvents, long[] outStats);
+    private static native void nativeAaudioOutputDestroy(long handle);
 }

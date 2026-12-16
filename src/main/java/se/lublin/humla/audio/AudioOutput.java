@@ -17,7 +17,9 @@
 
 package se.lublin.humla.audio;
 
+import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.os.Build;
 import android.os.Handler;
@@ -82,9 +84,10 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
     private int mLastObservedTrackUnderruns = 0;
     private final long[] mHeaderMetaScratch = new long[3];
     private volatile long mNativeRxHandle = 0L;
+    private volatile long mNativeAaudioHandle = 0L;
     private volatile int mNativeSpeakingCount = 0;
     private final int[] mTalkEventsScratch = new int[32];
-    private final long[] mRxStatsScratch = new long[2];
+    private final long[] mRxStatsScratch = new long[3];
 
     public AudioOutput(AudioOutputListener listener) {
         mListener = listener;
@@ -121,30 +124,27 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
         Log.v(TAG, "Using AudioTrack bufferBytes=" + trackBufferBytes
                 + " (min=" + minBufferSize + "), mixChunkSamples=" + mMixChunkSamples);
 
-        try {
-            mAudioTrack = new AudioTrack(audioStream,
-                    AudioHandler.SAMPLE_RATE,
-                    AudioFormat.CHANNEL_OUT_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    trackBufferBytes,
-                    AudioTrack.MODE_STREAM);
-            if (mAudioTrack.getState() != AudioTrack.STATE_INITIALIZED) {
-                mAudioTrack.release();
-                mAudioTrack = null;
-                throw new AudioInitializationException("AudioTrack failed to initialize");
-            }
-        } catch (IllegalArgumentException e) {
-            throw new AudioInitializationException(e);
-        }
+        mAudioTrack = createLowLatencyAudioTrack(audioStream, trackBufferBytes);
 
         mLastObservedTrackUnderruns = 0;
+        mNativeAaudioHandle = 0L;
         if (NativeAudio.isAvailable()) {
             try {
                 mNativeRxHandle = NativeAudio.rxMixerCreate(mMixChunkSamples);
                 Log.i(TAG, "Enabled unified Rust RxMixerEngine (handle=" + mNativeRxHandle + ")");
+                int aaudioUsage = (audioStream == AudioManager.STREAM_VOICE_CALL)
+                        ? AudioAttributes.USAGE_VOICE_COMMUNICATION
+                        : AudioAttributes.USAGE_MEDIA;
+                mNativeAaudioHandle = NativeAudio.aaudioOutputCreate(mNativeRxHandle, aaudioUsage);
+                if (mNativeAaudioHandle != 0L) {
+                    Log.i(TAG, "Enabled low-latency Rust AAudio output (handle=" + mNativeAaudioHandle + ")");
+                    mAudioTrack.release();
+                    mAudioTrack = null;
+                }
             } catch (NativeAudioException e) {
                 Log.w(TAG, "Failed to create Rust RxMixerEngine, falling back to Java AudioOutputSpeech", e);
                 mNativeRxHandle = 0L;
+                mNativeAaudioHandle = 0L;
             }
         }
         synchronized (mInactiveLock) {
@@ -195,6 +195,10 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
         if (mDecodeExecutorService != null) {
             mDecodeExecutorService.shutdownNow();
             mDecodeExecutorService = null;
+        }
+        if (mNativeAaudioHandle != 0L) {
+            NativeAudio.aaudioOutputDestroy(mNativeAaudioHandle);
+            mNativeAaudioHandle = 0L;
         }
         if (mNativeRxHandle != 0L) {
             NativeAudio.rxMixerDestroy(mNativeRxHandle);
@@ -250,10 +254,72 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
         }
     }
 
+    private static AudioTrack createLowLatencyAudioTrack(int audioStream, int trackBufferBytes)
+            throws AudioInitializationException {
+        AudioTrack track;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                int usage = (audioStream == AudioManager.STREAM_VOICE_CALL)
+                        ? AudioAttributes.USAGE_VOICE_COMMUNICATION
+                        : AudioAttributes.USAGE_MEDIA;
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(usage)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .setLegacyStreamType(audioStream)
+                        .build();
+                AudioFormat format = new AudioFormat.Builder()
+                        .setSampleRate(AudioHandler.SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build();
+                track = new AudioTrack.Builder()
+                        .setAudioAttributes(attrs)
+                        .setAudioFormat(format)
+                        .setBufferSizeInBytes(trackBufferBytes)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                        .build();
+            } else {
+                track = new AudioTrack(audioStream,
+                        AudioHandler.SAMPLE_RATE,
+                        AudioFormat.CHANNEL_OUT_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        trackBufferBytes,
+                        AudioTrack.MODE_STREAM);
+            }
+            if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                track.release();
+                throw new AudioInitializationException("AudioTrack failed to initialize");
+            }
+            return track;
+        } catch (IllegalArgumentException e) {
+            throw new AudioInitializationException(e);
+        }
+    }
+
     @Override
     public void run() {
         Log.v(TAG, "Started thread.");
         android.os.Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+        if (mNativeRxHandle != 0L && mNativeAaudioHandle != 0L) {
+            if (runNativeAaudioLoop(mNativeRxHandle, mNativeAaudioHandle)) {
+                return;
+            }
+            // AAudio disconnected or errored; initialize AudioTrack fallback cleanly.
+            Log.w(TAG, "AAudio output disconnected; falling back to low-latency AudioTrack.");
+            if (mAudioTrack == null && mRunning) {
+                try {
+                    int minBuf = AudioTrack.getMinBufferSize(AudioHandler.SAMPLE_RATE,
+                            AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                    int trackBufferBytes = Math.max(minBuf, AudioHandler.FRAME_SIZE * 2 * 4);
+                    mAudioTrack = createLowLatencyAudioTrack(AudioManager.STREAM_MUSIC, trackBufferBytes);
+                } catch (AudioInitializationException e) {
+                    Log.e(TAG, "AudioTrack fallback failed", e);
+                    mRunning = false;
+                    return;
+                }
+            }
+        }
         final AudioTrack track = mAudioTrack;
         if (track == null) {
             mRunning = false;
@@ -314,6 +380,48 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
         }
     }
 
+    private boolean runNativeAaudioLoop(long rxHandle, long aaudioHandle) {
+        while (mRunning) {
+            // Pure event-driven sleep: 0 wakeups/hour while channel is silent.
+            NativeAudio.rxMixerWaitForAudio(rxHandle, 0L);
+            if (!mRunning || mNativeRxHandle == 0L || mNativeAaudioHandle == 0L) {
+                return true;
+            }
+            if (!NativeAudio.aaudioOutputStart(aaudioHandle)) {
+                NativeAudio.aaudioOutputDestroy(aaudioHandle);
+                mNativeAaudioHandle = 0L;
+                return false;
+            }
+            mLastVoicePacketTime = android.os.SystemClock.elapsedRealtime();
+            while (mRunning) {
+                int res = NativeAudio.aaudioOutputPollEvents(
+                        aaudioHandle, 100L, mTalkEventsScratch, mRxStatsScratch);
+                mJitterMissingFrames.lazySet(mRxStatsScratch[0]);
+                mOpusDecodeAvgUs.lazySet(mRxStatsScratch[1]);
+                mAudioTrackUnderrunCount.lazySet(mRxStatsScratch[2]);
+                if (res == Integer.MIN_VALUE) {
+                    NativeAudio.aaudioOutputDestroy(aaudioHandle);
+                    mNativeAaudioHandle = 0L;
+                    return false;
+                } else if (res >= 0) {
+                    mLastVoicePacketTime = android.os.SystemClock.elapsedRealtime();
+                    if (res > 0) {
+                        dispatchNativeTalkEvents(res);
+                    }
+                } else {
+                    int eventCount = (-res) - 1;
+                    if (eventCount > 0) {
+                        dispatchNativeTalkEvents(eventCount);
+                    }
+                    NativeAudio.aaudioOutputStop(aaudioHandle);
+                    break;
+                }
+            }
+        }
+        NativeAudio.aaudioOutputStop(aaudioHandle);
+        return true;
+    }
+
     private void runNativeRxLoop(AudioTrack track, short[] mix) {
         boolean paused = false;
         while (mRunning) {
@@ -350,7 +458,7 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
                     track.stop();
                     paused = true;
                 }
-                NativeAudio.rxMixerWaitForAudio(handle, INACTIVE_WAIT_TIMEOUT_MS);
+                NativeAudio.rxMixerWaitForAudio(handle, 0L);
             }
         }
     }

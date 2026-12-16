@@ -106,7 +106,7 @@ public class AudioInput implements Runnable {
         }
 
         int frameSize = (sampleRate * AudioHandler.FRAME_SIZE) / AudioHandler.SAMPLE_RATE;
-        int bufferSize = Math.max(minBufferSize * 2, frameSize * 2 * 4);
+        int bufferSize = Math.max(minBufferSize, frameSize * 2 * 3);
 
         AudioRecord audioRecord;
         try {
