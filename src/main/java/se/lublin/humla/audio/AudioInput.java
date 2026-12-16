@@ -60,6 +60,12 @@ public class AudioInput implements Runnable {
     public AudioInput(AudioInputListener listener, int audioSource, int targetSampleRate,
                       String echoCancellationMethod)
             throws NativeAudioException, AudioInitializationException {
+        this(listener, audioSource, targetSampleRate, echoCancellationMethod, true);
+    }
+
+    public AudioInput(AudioInputListener listener, int audioSource, int targetSampleRate,
+                      String echoCancellationMethod, boolean enableHardwarePreprocessor)
+            throws NativeAudioException, AudioInitializationException {
         mListener = listener;
         this.mEchoCancellationMethod = echoCancellationMethod;
 
@@ -71,7 +77,11 @@ public class AudioInput implements Runnable {
                 if (enableEchoCancellation()) {
                     Log.w(TAG, "echo cancellation enabled: " + mEchoCancellationMethod);
                 }
-                setupHardwareAudioEffects();
+                if (enableHardwarePreprocessor) {
+                    setupHardwareAudioEffects();
+                } else {
+                    Log.i(TAG, "Hardware NS/AGC bypassed in favor of software AI preprocessor.");
+                }
                 break;
             } catch (AudioInitializationException e) {
                 // Continue iteration, probing for a supported sample rate.

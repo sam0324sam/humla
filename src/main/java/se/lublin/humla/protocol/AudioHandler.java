@@ -157,7 +157,7 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
         }
         mAudioSource = actualSource;
 
-        mInput = new AudioInput(this, mAudioSource, mSampleRate, mEchoCancellationMethod);
+        mInput = new AudioInput(this, mAudioSource, mSampleRate, mEchoCancellationMethod, !mPreprocessorEnabled);
         mOutput = new AudioOutput(mOutputListener);
     }
 
@@ -257,6 +257,7 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
             if (mInput.isHardwarePreprocessingActive()) {
                 Log.i(TAG, "Skipping software PreprocessingEncoder (hardware NS + AGC active).");
             } else {
+                Log.i(TAG, "Enabling software PreprocessingEncoder (RNNoise AI denoiser).");
                 encoder = new PreprocessingEncoder(encoder, FRAME_SIZE, SAMPLE_RATE);
             }
         }

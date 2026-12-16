@@ -215,4 +215,43 @@ public class NativeAudioTest {
             dec.destroy();
         }
     }
+
+    @Test
+    public void rnnoiseAttenuatesNoiseViaJni() throws Exception {
+        Assume.assumeTrue("Native library mumla_native must be loaded", NativeAudio.isAvailable());
+
+        long handle = NativeAudio.rnnoiseCreate();
+        Assert.assertTrue(handle != 0L);
+        try {
+            int state = 0x12345678;
+            double initialRms = 0.0;
+            double finalRms = 0.0;
+            for (int f = 0; f < 50; f++) {
+                short[] pcm = new short[AudioHandler.FRAME_SIZE];
+                double sumSq = 0.0;
+                for (int i = 0; i < pcm.length; i++) {
+                    state = state * 1664525 + 1013904223;
+                    short s = (short) (((short) (state >>> 16)) / 22);
+                    pcm[i] = s;
+                    sumSq += (double) s * s;
+                }
+                if (f == 0) {
+                    initialRms = Math.sqrt(sumSq / pcm.length);
+                }
+                float vad = NativeAudio.rnnoiseProcess(handle, pcm, pcm.length);
+                Assert.assertTrue("Expected valid VAD probability", vad >= 0.0f && vad <= 1.0f);
+                double outSq = 0.0;
+                for (short s : pcm) {
+                    outSq += (double) s * s;
+                }
+                finalRms = Math.sqrt(outSq / pcm.length);
+            }
+            Assert.assertTrue(
+                    "Expected RNNoise to attenuate noise: initial=" + initialRms + " final=" + finalRms,
+                    finalRms < initialRms * 0.6);
+        } finally {
+            NativeAudio.rnnoiseDestroy(handle);
+            NativeAudio.rnnoiseDestroy(handle);
+        }
+    }
 }

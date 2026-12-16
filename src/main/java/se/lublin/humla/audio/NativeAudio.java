@@ -281,6 +281,24 @@ public final class NativeAudio {
         }
     }
 
+    public static long rnnoiseCreate() throws NativeAudioException {
+        ensureLoaded();
+        return nativeRnnoiseCreate();
+    }
+
+    public static float rnnoiseProcess(long handle, short[] pcm, int len) {
+        if (!isAvailable() || handle == 0L || pcm == null || len <= 0) {
+            return -1.0f;
+        }
+        return nativeRnnoiseProcess(handle, pcm, len);
+    }
+
+    public static void rnnoiseDestroy(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeRnnoiseDestroy(handle);
+        }
+    }
+
     private static byte[] extractDirectBytes(ByteBuffer input, int inputSize, byte[] scratch) {
         byte[] buf = scratch.length >= inputSize ? scratch : new byte[inputSize];
         int savedPos = input.position();
@@ -492,4 +510,8 @@ public final class NativeAudio {
     private static native int nativeSpeexDecodeShort(long handle, byte[] data, int offset, int len,
                                                      short[] outPcm, int frameSize);
     private static native void nativeSpeexDecoderDestroy(long handle);
+
+    private static native long nativeRnnoiseCreate();
+    private static native float nativeRnnoiseProcess(long handle, short[] pcm, int len);
+    private static native void nativeRnnoiseDestroy(long handle);
 }
