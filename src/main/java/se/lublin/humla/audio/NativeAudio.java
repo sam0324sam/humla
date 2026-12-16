@@ -376,6 +376,12 @@ public final class NativeAudio {
         }
     }
 
+    public static void rxMixerSetTonesEnabled(long handle, boolean enabled) {
+        if (isAvailable() && handle != 0L) {
+            nativeRxMixerSetTonesEnabled(handle, enabled);
+        }
+    }
+
     public static void rxMixerClear(long handle) {
         if (isAvailable() && handle != 0L) {
             nativeRxMixerClear(handle);
@@ -775,6 +781,7 @@ public final class NativeAudio {
                                                     int[] outTalkEvents, long[] outStats);
     private static native boolean nativeRxMixerWaitForAudio(long handle, long timeoutMs);
     private static native void nativeRxMixerNotifyAudio(long handle);
+    private static native void nativeRxMixerSetTonesEnabled(long handle, boolean enabled);
     private static native void nativeRxMixerClear(long handle);
     private static native void nativeRxMixerDestroy(long handle);
 
