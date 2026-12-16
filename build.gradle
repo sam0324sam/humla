@@ -35,12 +35,6 @@ repositories {
 
 dependencies {
     api 'com.google.protobuf:protobuf-java:3.11.4'
-    api 'com.madgag.spongycastle:core:1.51.0.0'
-
-    // Custom PKCS12 keybag parse modifications to support Mumble unencrypted certificates
-    // Source: https://github.com/Morlunk/spongycastle/tree/pkcs12-keybag-fixes
-    api files('libs/humla-spongycastle/prov/build/libs/prov-1.51.0.0.jar',
-              'libs/humla-spongycastle/pkix/build/libs/pkix-1.51.0.0.jar')
 
     implementation 'com.googlecode.javacpp:javacpp:0.7'
     implementation 'org.jetbrains:annotations:18.0.0'
@@ -73,8 +67,9 @@ android {
     sourceSets.test.java.srcDir rootProject.file('rust/ocb-aes128-ref/src/main/java')
 
     testOptions {
+        unitTests.returnDefaultValues = true
         unitTests.all {
-            def rustReleaseDir = rootProject.file('rust/ocb-aes128-rs/target/release')
+            def rustReleaseDir = rootProject.file('rust/mumla-native/target/release')
             if (rustReleaseDir.exists()) {
                 systemProperty 'java.library.path', rustReleaseDir.absolutePath
             }

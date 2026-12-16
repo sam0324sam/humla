@@ -30,15 +30,21 @@ import java.security.KeyStore;
 import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
 import java.security.NoSuchProviderException;
+import java.security.Principal;
+import java.security.PrivateKey;
 import java.security.UnrecoverableKeyException;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.Locale;
 
+import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509ExtendedKeyManager;
 import javax.net.ssl.X509TrustManager;
 
 public class HumlaSSLSocketFactory {
@@ -49,10 +55,27 @@ public class HumlaSSLSocketFactory {
     private HumlaTrustManagerWrapper mTrustWrapper;
 
     public HumlaSSLSocketFactory(KeyStore keystore, String keystorePassword, String trustStorePath, String trustStorePassword, String trustStoreFormat) throws NoSuchAlgorithmException, KeyManagementException, KeyStoreException, UnrecoverableKeyException, NoSuchProviderException, IOException, CertificateException {
-        mContext = SSLContext.getInstance("TLS");
-
         KeyManagerFactory kmf = KeyManagerFactory.getInstance("X509");
         kmf.init(keystore, keystorePassword != null ? keystorePassword.toCharArray() : new char[0]);
+        initSslContext(kmf.getKeyManagers(), trustStorePath, trustStorePassword, trustStoreFormat);
+    }
+
+    public HumlaSSLSocketFactory(PrivateKey privateKey, X509Certificate[] certChain,
+                                 String trustStorePath, String trustStorePassword, String trustStoreFormat)
+            throws NoSuchAlgorithmException, KeyManagementException, KeyStoreException,
+            NoSuchProviderException, IOException, CertificateException {
+        KeyManager[] keyManagers = null;
+        if (privateKey != null && certChain != null && certChain.length > 0) {
+            keyManagers = new KeyManager[] { new SingleCertX509KeyManager(privateKey, certChain) };
+        }
+        initSslContext(keyManagers, trustStorePath, trustStorePassword, trustStoreFormat);
+    }
+
+    private void initSslContext(KeyManager[] keyManagers, String trustStorePath,
+                                String trustStorePassword, String trustStoreFormat)
+            throws NoSuchAlgorithmException, KeyManagementException, KeyStoreException,
+            IOException, CertificateException {
+        mContext = SSLContext.getInstance("TLS");
 
         if (trustStorePath != null) {
             KeyStore trustStore = KeyStore.getInstance(trustStoreFormat);
@@ -70,7 +93,7 @@ public class HumlaSSLSocketFactory {
             Log.i(TAG, "Using system trust store");
         }
 
-        mContext.init(kmf.getKeyManagers(), new TrustManager[] { mTrustWrapper }, null);
+        mContext.init(keyManagers, new TrustManager[] { mTrustWrapper }, null);
     }
 
     /**
@@ -96,6 +119,86 @@ public class HumlaSSLSocketFactory {
      */
     public X509Certificate[] getServerChain() {
         return mTrustWrapper.getServerChain();
+    }
+
+    private static final class SingleCertX509KeyManager extends X509ExtendedKeyManager {
+        private static final String ALIAS = "humla-client";
+        private final PrivateKey mPrivateKey;
+        private final X509Certificate[] mChain;
+        private final String mKeyAlgorithm;
+
+        SingleCertX509KeyManager(PrivateKey privateKey, X509Certificate[] certChain) {
+            mPrivateKey = privateKey;
+            mChain = certChain.clone();
+            String alg = privateKey.getAlgorithm();
+            mKeyAlgorithm = alg != null ? alg.toUpperCase(Locale.US) : "";
+        }
+
+        private static String normalizeKeyType(String keyType) {
+            if (keyType == null) {
+                return "";
+            }
+            String upper = keyType.toUpperCase(Locale.US);
+            if ("EC_EC".equals(upper) || "EC_RSA".equals(upper)) {
+                return "EC";
+            }
+            return upper;
+        }
+
+        private boolean matchesKeyType(String keyType) {
+            if (mKeyAlgorithm.isEmpty()) {
+                return true;
+            }
+            return mKeyAlgorithm.equals(normalizeKeyType(keyType));
+        }
+
+        @Override
+        public String[] getClientAliases(String keyType, Principal[] issuers) {
+            return matchesKeyType(keyType) ? new String[] { ALIAS } : null;
+        }
+
+        @Override
+        public String chooseClientAlias(String[] keyType, Principal[] issuers, Socket socket) {
+            if (keyType == null || keyType.length == 0) {
+                return ALIAS;
+            }
+            for (String type : keyType) {
+                if (matchesKeyType(type)) {
+                    return ALIAS;
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public String chooseEngineClientAlias(String[] keyType, Principal[] issuers, SSLEngine engine) {
+            return chooseClientAlias(keyType, issuers, null);
+        }
+
+        @Override
+        public String[] getServerAliases(String keyType, Principal[] issuers) {
+            return null;
+        }
+
+        @Override
+        public String chooseServerAlias(String keyType, Principal[] issuers, Socket socket) {
+            return null;
+        }
+
+        @Override
+        public String chooseEngineServerAlias(String keyType, Principal[] issuers, SSLEngine engine) {
+            return null;
+        }
+
+        @Override
+        public X509Certificate[] getCertificateChain(String alias) {
+            return ALIAS.equals(alias) ? mChain.clone() : null;
+        }
+
+        @Override
+        public PrivateKey getPrivateKey(String alias) {
+            return ALIAS.equals(alias) ? mPrivateKey : null;
+        }
     }
 
     /**

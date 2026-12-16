@@ -25,19 +25,15 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
 
-import org.spongycastle.jce.provider.BouncyCastleProvider;
-
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.ConnectException;
 import java.nio.ByteBuffer;
 import java.security.InvalidKeyException;
 import java.security.KeyManagementException;
-import java.security.KeyStore;
 import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
 import java.security.NoSuchProviderException;
-import java.security.UnrecoverableKeyException;
+import java.security.PrivateKey;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.Collection;
@@ -783,18 +779,17 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
 
     private HumlaSSLSocketFactory createSocketFactory() throws HumlaException {
         try {
-            KeyStore keyStore = null;
             if (mCertificate != null) {
-                keyStore = KeyStore.getInstance("PKCS12", new BouncyCastleProvider());
-                ByteArrayInputStream inputStream = new ByteArrayInputStream(mCertificate);
-                keyStore.load(inputStream, mCertificatePassword != null ?
-                        mCertificatePassword.toCharArray() : new char[0]);
+                Pkcs12CertStore.DecodedIdentity identity =
+                        Pkcs12CertStore.decode(mCertificate, mCertificatePassword);
+                return new HumlaSSLSocketFactory(identity.privateKey, identity.certificateChain,
+                        mTrustStorePath, mTrustStorePassword, mTrustStoreFormat);
             }
 
-            return new HumlaSSLSocketFactory(keyStore, mCertificatePassword, mTrustStorePath,
-                    mTrustStorePassword, mTrustStoreFormat);
-        } catch (KeyManagementException | KeyStoreException | UnrecoverableKeyException e) {
-            throw new HumlaException("Could not recover keys from certificate", e,
+            return new HumlaSSLSocketFactory((PrivateKey) null, (X509Certificate[]) null,
+                    mTrustStorePath, mTrustStorePassword, mTrustStoreFormat);
+        } catch (KeyManagementException | KeyStoreException e) {
+            throw new HumlaException("Could not initialize TLS context", e,
                     HumlaException.HumlaDisconnectReason.OTHER_ERROR);
         } catch (IOException e) {
             throw new HumlaException("Could not read certificate file", e,
@@ -803,7 +798,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
             throw new HumlaException("Could not read certificate", e,
                     HumlaException.HumlaDisconnectReason.OTHER_ERROR);
         } catch (NoSuchAlgorithmException | NoSuchProviderException e) {
-            throw new RuntimeException("SpongyCastle provider initialization failed", e);
+            throw new RuntimeException("SSL context initialization failed", e);
         }
     }
 

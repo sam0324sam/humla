@@ -22,7 +22,7 @@ public final class OcbAes128Native {
     static {
         boolean loaded;
         try {
-            System.loadLibrary("ocb_aes128_rs");
+            System.loadLibrary("mumla_native");
             loaded = true;
         } catch (Throwable ignored) {
             loaded = false;
