@@ -392,7 +392,6 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
                 mNativeAaudioHandle = 0L;
                 return false;
             }
-            mLastVoicePacketTime = android.os.SystemClock.elapsedRealtime();
             while (mRunning) {
                 int res = NativeAudio.aaudioOutputPollEvents(
                         aaudioHandle, 100L, mTalkEventsScratch, mRxStatsScratch);
@@ -404,9 +403,11 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
                     mNativeAaudioHandle = 0L;
                     return false;
                 } else if (res >= 0) {
-                    mLastVoicePacketTime = android.os.SystemClock.elapsedRealtime();
                     if (res > 0) {
                         dispatchNativeTalkEvents(res);
+                    }
+                    if (mNativeSpeakingCount > 0) {
+                        mLastVoicePacketTime = android.os.SystemClock.elapsedRealtime();
                     }
                 } else {
                     int eventCount = (-res) - 1;
@@ -435,8 +436,10 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
             mOpusDecodeAvgUs.lazySet(mRxStatsScratch[1]);
 
             if (res >= 0) {
-                mLastVoicePacketTime = android.os.SystemClock.elapsedRealtime();
                 dispatchNativeTalkEvents(res);
+                if (mNativeSpeakingCount > 0) {
+                    mLastVoicePacketTime = android.os.SystemClock.elapsedRealtime();
+                }
                 if (paused) {
                     track.play();
                     paused = false;
@@ -494,6 +497,11 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
 
     public long getNativeRxHandle() {
         return mNativeRxHandle;
+    }
+
+    public boolean playNativeLocalTone(int toneType) {
+        long handle = mNativeRxHandle;
+        return handle != 0L && NativeAudio.rxMixerPlayLocalTone(handle, toneType);
     }
 
     /**

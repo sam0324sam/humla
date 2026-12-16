@@ -376,10 +376,17 @@ public final class NativeAudio {
         }
     }
 
+    public static final int RX_LOCAL_TONE_START = 1;
+    public static final int RX_LOCAL_TONE_END = 2;
+
     public static void rxMixerSetTonesEnabled(long handle, boolean enabled) {
         if (isAvailable() && handle != 0L) {
             nativeRxMixerSetTonesEnabled(handle, enabled);
         }
+    }
+
+    public static boolean rxMixerPlayLocalTone(long handle, int toneType) {
+        return isAvailable() && handle != 0L && nativeRxMixerPlayLocalTone(handle, toneType);
     }
 
     public static void rxMixerClear(long handle) {
@@ -782,6 +789,7 @@ public final class NativeAudio {
     private static native boolean nativeRxMixerWaitForAudio(long handle, long timeoutMs);
     private static native void nativeRxMixerNotifyAudio(long handle);
     private static native void nativeRxMixerSetTonesEnabled(long handle, boolean enabled);
+    private static native boolean nativeRxMixerPlayLocalTone(long handle, int toneType);
     private static native void nativeRxMixerClear(long handle);
     private static native void nativeRxMixerDestroy(long handle);
 

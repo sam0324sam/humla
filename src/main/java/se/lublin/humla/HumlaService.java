@@ -1263,6 +1263,11 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
         return false;
     }
 
+    public boolean playNativePttTone(int toneType) {
+        AudioHandler handler = mAudioHandler;
+        return handler != null && handler.playNativeLocalTone(toneType);
+    }
+
     @Override
     public void joinChannel(int channel) {
         moveUserToChannel(getSessionId(), channel);
