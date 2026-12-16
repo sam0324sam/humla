@@ -20,7 +20,7 @@ package se.lublin.humla.net;
 import android.net.SSLCertificateSocketFactory;
 import android.util.Log;
 
-import com.google.protobuf.Message;
+import com.google.protobuf.MessageLite;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -263,7 +263,7 @@ public class HumlaTCP extends HumlaNetworkThread {
     /**
      * Attempts to send a protobuf message over TCP. Thread-safe, executes on a single threaded executor.
      */
-    public void sendMessage(final Message message, final HumlaTCPMessageType messageType) {
+    public void sendMessage(final MessageLite message, final HumlaTCPMessageType messageType) {
         if (!mConnected || !mRunning) {
             return;
         }

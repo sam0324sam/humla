@@ -254,4 +254,41 @@ public class NativeAudioTest {
             NativeAudio.rnnoiseDestroy(handle);
         }
     }
+
+    @Test
+    public void fusedTxPipelineMixerAndUdpHeaderParseWorkViaJni() throws Exception {
+        Assume.assumeTrue("Native library mumla_native must be loaded", NativeAudio.isAvailable());
+
+        OpusEncoder fused = new OpusEncoder(
+                AudioHandler.SAMPLE_RATE, 1, AudioHandler.FRAME_SIZE, 2, 32000, 1024, true);
+        try {
+            short[] frame = synthSine(AudioHandler.FRAME_SIZE, AudioHandler.SAMPLE_RATE, 440.0, 8000.0);
+            Assert.assertEquals(0, fused.encode(frame, AudioHandler.FRAME_SIZE));
+            int encoded = fused.encode(frame, AudioHandler.FRAME_SIZE);
+            Assert.assertTrue(encoded > 2);
+            Assert.assertTrue(fused.isReady());
+            PacketBuffer pb = PacketBuffer.allocate(1024);
+            fused.getEncodedData(pb);
+            Assert.assertEquals(32000, fused.getBitrate());
+        } finally {
+            fused.destroy();
+        }
+
+        byte[] udpPkt = new byte[]{0x20, 0x2A, (byte) 0x81, 0x2C, 0x11, 0x22};
+        long[] meta = new long[3];
+        Assert.assertTrue(NativeAudio.parseUdpVoiceHeader(udpPkt, udpPkt.length, meta));
+        Assert.assertEquals(42L, meta[0]);
+        Assert.assertEquals(300L, meta[1]);
+        Assert.assertEquals(4L, meta[2]);
+
+        float[][] sources = new float[][]{
+                new float[]{0.5f, -0.5f, 0.8f, -0.9f},
+                new float[]{0.25f, 0.25f, 0.8f, -0.9f}
+        };
+        short[] mixed = new short[4];
+        NativeAudio.mixFloatToShort(sources, 2, mixed, 0, 4);
+        Assert.assertTrue(Math.abs(mixed[0] - (int) (0.75f * Short.MAX_VALUE)) <= 1);
+        Assert.assertEquals(Short.MAX_VALUE, mixed[2]);
+        Assert.assertEquals(-Short.MAX_VALUE, mixed[3]);
+    }
 }

@@ -43,6 +43,10 @@ public class PacketBuffer {
         mBuffer.limit(len);
     }
 
+    public PacketBuffer(byte[] data, int offset, int len) {
+        mBuffer = ByteBuffer.wrap(data, offset, len).slice();
+    }
+
     /**
      * Returns the current size of the packet.
      * @return The number of bytes written to the packet buffer.

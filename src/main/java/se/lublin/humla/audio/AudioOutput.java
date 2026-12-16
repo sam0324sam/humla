@@ -80,6 +80,7 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
     private final AtomicLong mJitterMissingFrames = new AtomicLong(0);
     private final AtomicLong mOpusDecodeAvgUs = new AtomicLong(0);
     private int mLastObservedTrackUnderruns = 0;
+    private final long[] mHeaderMetaScratch = new long[3];
 
     public AudioOutput(AudioOutputListener listener) {
         mListener = listener;
@@ -377,14 +378,31 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
         mLastVoicePacketTime = android.os.SystemClock.elapsedRealtime();
 
         byte msgFlags = (byte) (data[0] & 0x1f);
-        PacketBuffer pds = new PacketBuffer(data, data.length);
-        pds.skip(1);
-        int session = (int) pds.readLong();
-        User user = mListener.getUser(session);
-        if (user != null && !user.isLocalMuted()) {
-            // TODO check for whispers here
-            int seq = (int) pds.readLong();
+        int session;
+        int seq;
+        PacketBuffer dataBuffer;
+        if (NativeAudio.parseUdpVoiceHeader(data, data.length, mHeaderMetaScratch)) {
+            session = (int) mHeaderMetaScratch[0];
+            seq = (int) mHeaderMetaScratch[1];
+            int payloadOffset = (int) mHeaderMetaScratch[2];
+            User user = mListener.getUser(session);
+            if (user == null || user.isLocalMuted()) {
+                return;
+            }
+            dataBuffer = new PacketBuffer(data, payloadOffset, data.length - payloadOffset);
+        } else {
+            PacketBuffer pds = new PacketBuffer(data, data.length);
+            pds.skip(1);
+            session = (int) pds.readLong();
+            User user = mListener.getUser(session);
+            if (user == null || user.isLocalMuted()) {
+                return;
+            }
+            seq = (int) pds.readLong();
+            dataBuffer = new PacketBuffer(pds.bufferBlock(pds.left()));
+        }
 
+        {
             AudioOutputSpeech aop;
             AudioOutputSpeech replaced = null;
             mPacketLock.lock();
@@ -400,13 +418,17 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
                 }
                 if (aop == null) {
                     try {
+                        User user = mListener.getUser(session);
+                        if (user == null) {
+                            return;
+                        }
                         aop = new AudioOutputSpeech(user, messageType, mMixChunkSamples, this,
                                 mJitterMissingFrames, mOpusDecodeAvgUs);
                     } catch (NativeAudioException e) {
-                        Log.w(TAG, "Failed to create audio user " + user.getName(), e);
+                        Log.w(TAG, "Failed to create audio user " + session, e);
                         return;
                     }
-                    Log.v(TAG, "Created audio user " + user.getName());
+                    Log.v(TAG, "Created audio user " + aop.getUser().getName());
                     mAudioOutputs.put(session, aop);
                 }
             } finally {
@@ -417,7 +439,6 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
                 replaced.destroy();
             }
 
-            PacketBuffer dataBuffer = new PacketBuffer(pds.bufferBlock(pds.left()));
             aop.addFrameToBuffer(dataBuffer, msgFlags, seq);
 
             synchronized (mInactiveLock) {

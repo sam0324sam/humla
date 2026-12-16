@@ -9,11 +9,24 @@ import java.util.Collection;
  */
 public class BasicClippingShortMixer implements IAudioMixer<float[], short[]> {
     private float[] mMixBuffer;
+    private float[][] mSourceScratch = new float[4][];
 
     @Override
     public void mix(Collection<IAudioMixerSource<float[]>> sources, short[] buffer, int bufferOffset,
                     int bufferLength) {
         if (bufferLength <= 0 || sources.isEmpty()) {
+            return;
+        }
+        if (NativeAudio.isAvailable()) {
+            int count = sources.size();
+            if (mSourceScratch.length < count) {
+                mSourceScratch = new float[count][];
+            }
+            int idx = 0;
+            for (IAudioMixerSource<float[]> source : sources) {
+                mSourceScratch[idx++] = source.getSamples();
+            }
+            NativeAudio.mixFloatToShort(mSourceScratch, idx, buffer, bufferOffset, bufferLength);
             return;
         }
         if (mMixBuffer == null || mMixBuffer.length < bufferLength) {

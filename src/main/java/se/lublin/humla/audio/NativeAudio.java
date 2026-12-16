@@ -299,6 +299,53 @@ public final class NativeAudio {
         }
     }
 
+    public static long txPipelineCreate(int sampleRate, int channels, int frameSize,
+                                        int framesPerPacket, int bitrate, boolean enableRnnoise)
+            throws NativeAudioException {
+        ensureLoaded();
+        return nativeTxPipelineCreate(sampleRate, channels, frameSize, framesPerPacket, bitrate, enableRnnoise);
+    }
+
+    public static int txPipelineEncode(long handle, short[] pcm, int frameSize, byte[] outData, int maxDataBytes) {
+        if (!isAvailable() || handle == 0L || pcm == null || outData == null) {
+            return OPUS_BAD_ARG;
+        }
+        return nativeTxPipelineEncode(handle, pcm, frameSize, outData, maxDataBytes);
+    }
+
+    public static int txPipelineFlush(long handle, byte[] outData, int maxDataBytes) {
+        if (!isAvailable() || handle == 0L || outData == null) {
+            return OPUS_BAD_ARG;
+        }
+        return nativeTxPipelineFlush(handle, outData, maxDataBytes);
+    }
+
+    public static int txPipelineCtlGetInt(long handle, int request) {
+        if (!isAvailable() || handle == 0L) {
+            return OPUS_BAD_ARG;
+        }
+        return nativeTxPipelineCtlGetInt(handle, request);
+    }
+
+    public static void txPipelineDestroy(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeTxPipelineDestroy(handle);
+        }
+    }
+
+    public static boolean parseUdpVoiceHeader(byte[] data, int len, long[] outMeta) {
+        if (!isAvailable() || data == null || outMeta == null || outMeta.length < 3 || len < 3) {
+            return false;
+        }
+        return nativeParseUdpVoiceHeader(data, len, outMeta);
+    }
+
+    public static void mixFloatToShort(float[][] sources, int sourceCount, short[] outPcm, int offset, int len) {
+        if (isAvailable() && sources != null && sourceCount > 0 && outPcm != null && len > 0) {
+            nativeMixFloatToShort(sources, sourceCount, outPcm, offset, len);
+        }
+    }
+
     private static byte[] extractDirectBytes(ByteBuffer input, int inputSize, byte[] scratch) {
         byte[] buf = scratch.length >= inputSize ? scratch : new byte[inputSize];
         int savedPos = input.position();
@@ -514,4 +561,16 @@ public final class NativeAudio {
     private static native long nativeRnnoiseCreate();
     private static native float nativeRnnoiseProcess(long handle, short[] pcm, int len);
     private static native void nativeRnnoiseDestroy(long handle);
+
+    private static native long nativeTxPipelineCreate(int sampleRate, int channels, int frameSize,
+                                                      int framesPerPacket, int bitrate, boolean enableRnnoise);
+    private static native int nativeTxPipelineEncode(long handle, short[] pcm, int frameSize,
+                                                     byte[] outData, int maxDataBytes);
+    private static native int nativeTxPipelineFlush(long handle, byte[] outData, int maxDataBytes);
+    private static native int nativeTxPipelineCtlGetInt(long handle, int request);
+    private static native void nativeTxPipelineDestroy(long handle);
+
+    private static native boolean nativeParseUdpVoiceHeader(byte[] data, int len, long[] outMeta);
+    private static native void nativeMixFloatToShort(float[][] sources, int sourceCount,
+                                                     short[] outPcm, int offset, int len);
 }

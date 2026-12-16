@@ -80,8 +80,20 @@ public class HumlaException extends Exception implements Parcelable {
         mReason = (ordinal >= 0 && ordinal < values.length)
                 ? values[ordinal]
                 : HumlaDisconnectReason.OTHER_ERROR;
-        mReject = (Mumble.Reject) in.readSerializable();
-        mUserRemove = (Mumble.UserRemove) in.readSerializable();
+        byte[] rejectBytes = in.createByteArray();
+        if (rejectBytes != null) {
+            try {
+                mReject = Mumble.Reject.parseFrom(rejectBytes);
+            } catch (com.google.protobuf.InvalidProtocolBufferException ignored) {
+            }
+        }
+        byte[] userRemoveBytes = in.createByteArray();
+        if (userRemoveBytes != null) {
+            try {
+                mUserRemove = Mumble.UserRemove.parseFrom(userRemoveBytes);
+            } catch (com.google.protobuf.InvalidProtocolBufferException ignored) {
+            }
+        }
     }
 
     public HumlaDisconnectReason getReason() {
@@ -105,8 +117,8 @@ public class HumlaException extends Exception implements Parcelable {
         dest.writeString(getMessage());
         dest.writeSerializable(getCause());
         dest.writeInt(mReason != null ? mReason.ordinal() : HumlaDisconnectReason.OTHER_ERROR.ordinal());
-        dest.writeSerializable(mReject);
-        dest.writeSerializable(mUserRemove);
+        dest.writeByteArray(mReject != null ? mReject.toByteArray() : null);
+        dest.writeByteArray(mUserRemove != null ? mUserRemove.toByteArray() : null);
     }
 
     public enum HumlaDisconnectReason {

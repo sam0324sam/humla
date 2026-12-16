@@ -23,7 +23,7 @@ import android.util.Log;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
-import com.google.protobuf.Message;
+import com.google.protobuf.MessageLite;
 
 import java.io.IOException;
 import java.net.ConnectException;
@@ -802,7 +802,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
         }
     }
 
-    public void sendTCPMessage(Message message, HumlaTCPMessageType messageType) {
+    public void sendTCPMessage(MessageLite message, HumlaTCPMessageType messageType) {
         HumlaTCP tcp = mTCP;
         if (!mConnected || tcp == null) return;
         tcp.sendMessage(message, messageType);
@@ -856,7 +856,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
         }
 
         try {
-            Message message = getProtobufMessage(data, type);
+            MessageLite message = getProtobufMessage(data, type);
             for (HumlaTCPMessageListener handler : mTCPHandlers) {
                 broadcastTCPMessage(handler, message, type);
             }
@@ -970,7 +970,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
         data[0] = (byte) ((dataType.ordinal() << 5) & 0xFF);
     }
 
-    public static Message getProtobufMessage(byte[] data, HumlaTCPMessageType messageType) throws InvalidProtocolBufferException {
+    public static MessageLite getProtobufMessage(byte[] data, HumlaTCPMessageType messageType) throws InvalidProtocolBufferException {
         switch (messageType) {
             case Authenticate:
                 return Mumble.Authenticate.parseFrom(data);
@@ -1029,7 +1029,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
         }
     }
 
-    public final void broadcastTCPMessage(HumlaTCPMessageListener handler, Message msg, HumlaTCPMessageType messageType) {
+    public final void broadcastTCPMessage(HumlaTCPMessageListener handler, MessageLite msg, HumlaTCPMessageType messageType) {
         switch (messageType) {
             case Authenticate:
                 handler.messageAuthenticate((Mumble.Authenticate) msg);

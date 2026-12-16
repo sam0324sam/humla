@@ -242,18 +242,22 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
             return;
         }
 
+        boolean useFusedTxPipeline = mPreprocessorEnabled && !mInput.isHardwarePreprocessingActive();
         IEncoder encoder;
         switch (codec) {
             case UDPVoiceOpus:
                 encoder = new OpusEncoder(SAMPLE_RATE, 1, FRAME_SIZE, mFramesPerPacket, mBitrate,
-                        MAX_BUFFER_SIZE);
+                        MAX_BUFFER_SIZE, useFusedTxPipeline);
+                if (useFusedTxPipeline) {
+                    Log.i(TAG, "Enabled fused native TX pipeline (RNNoise AI denoiser + Opus).");
+                }
                 break;
             default:
                 Log.w(TAG, "Unsupported codec (" + codec + "), Opus-only client.");
                 return;
         }
 
-        if (mPreprocessorEnabled) {
+        if (mPreprocessorEnabled && !useFusedTxPipeline) {
             if (mInput.isHardwarePreprocessingActive()) {
                 Log.i(TAG, "Skipping software PreprocessingEncoder (hardware NS + AGC active).");
             } else {

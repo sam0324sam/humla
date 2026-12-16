@@ -24,9 +24,11 @@ buildscript {
     }
     dependencies {
         classpath 'com.android.tools.build:gradle:8.13.2'
+        classpath 'com.google.protobuf:protobuf-gradle-plugin:0.9.4'
     }
 }
 apply plugin: 'com.android.library'
+apply plugin: 'com.google.protobuf'
 
 repositories {
     mavenCentral()
@@ -34,7 +36,7 @@ repositories {
 }
 
 dependencies {
-    api 'com.google.protobuf:protobuf-java:3.11.4'
+    api 'com.google.protobuf:protobuf-javalite:3.25.5'
 
     implementation 'org.jetbrains:annotations:18.0.0'
     implementation 'org.minidns:minidns-hla:0.3.4'
@@ -106,5 +108,20 @@ android {
         explainIssues = true
         ignoreWarnings = false
         quiet = false
+    }
+}
+
+protobuf {
+    protoc {
+        artifact = 'com.google.protobuf:protoc:3.25.5'
+    }
+    generateProtoTasks {
+        all().each { task ->
+            task.builtins {
+                java {
+                    option 'lite'
+                }
+            }
+        }
     }
 }
