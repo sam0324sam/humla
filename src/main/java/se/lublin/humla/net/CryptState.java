@@ -79,12 +79,46 @@ public class CryptState {
     private final byte[] mDecBuffer = new byte[AES_BLOCK_SIZE];
     private final byte[] mDecPad = new byte[AES_BLOCK_SIZE];
 
+    private final boolean mPreferNative;
+    private volatile long mNativeHandle = 0L;
+
     volatile long mLastGoodStart;
     volatile long mLastRequestStart;
     volatile boolean mInit = false;
 
+    public CryptState() {
+        this(true);
+    }
+
+    public CryptState(boolean preferNative) {
+        mPreferNative = preferNative;
+    }
+
     public boolean isValid() {
         return mInit;
+    }
+
+    public boolean isNativeEnabled() {
+        return mInit && mNativeHandle != 0L;
+    }
+
+    /**
+     * Releases any native OCB-AES128 cipher handle and resets initialized state.
+     */
+    public void close() {
+        synchronized (mEncryptLock) {
+            synchronized (mDecryptLock) {
+                long oldHandle = mNativeHandle;
+                mNativeHandle = 0L;
+                mInit = false;
+                mEncryptCipher = null;
+                mDecryptCipher = null;
+                mDecryptEncCipher = null;
+                if (oldHandle != 0L) {
+                    OcbAes128Native.destroy(oldHandle);
+                }
+            }
+        }
     }
 
     /**
@@ -190,24 +224,40 @@ public class CryptState {
 
         synchronized (mEncryptLock) {
             synchronized (mDecryptLock) {
-                try {
-                    mEncryptCipher = Cipher.getInstance(AES_TRANSFORMATION);
-                    mDecryptCipher = Cipher.getInstance(AES_TRANSFORMATION);
-                    mDecryptEncCipher = Cipher.getInstance(AES_TRANSFORMATION);
-                } catch (final NoSuchAlgorithmException | NoSuchPaddingException e) {
-                    throw new InvalidKeyException("AES/ECB/NoPadding cipher unavailable", e);
+                long oldHandle = mNativeHandle;
+                mNativeHandle = 0L;
+                if (oldHandle != 0L) {
+                    OcbAes128Native.destroy(oldHandle);
                 }
 
-                final SecretKeySpec cryptKey = new SecretKeySpec(rkey, 0, AES_BLOCK_SIZE, "AES");
                 System.arraycopy(rkey, 0, mRawKey, 0, AES_BLOCK_SIZE);
                 System.arraycopy(eiv, 0, mEncryptIV, 0, AES_BLOCK_SIZE);
                 System.arraycopy(div, 0, mDecryptIV, 0, AES_BLOCK_SIZE);
                 // Seed history with previous epoch so initial forward jumps never false-positive when div[1] == 0
                 Arrays.fill(mDecryptHistory, (byte) (mDecryptIV[1] - 1));
 
-                mEncryptCipher.init(Cipher.ENCRYPT_MODE, cryptKey);
-                mDecryptCipher.init(Cipher.DECRYPT_MODE, cryptKey);
-                mDecryptEncCipher.init(Cipher.ENCRYPT_MODE, cryptKey);
+                long nativeHandle = (mPreferNative && OcbAes128Native.isAvailable())
+                        ? OcbAes128Native.create(mRawKey)
+                        : 0L;
+                if (nativeHandle != 0L) {
+                    mNativeHandle = nativeHandle;
+                    mEncryptCipher = null;
+                    mDecryptCipher = null;
+                    mDecryptEncCipher = null;
+                } else {
+                    try {
+                        mEncryptCipher = Cipher.getInstance(AES_TRANSFORMATION);
+                        mDecryptCipher = Cipher.getInstance(AES_TRANSFORMATION);
+                        mDecryptEncCipher = Cipher.getInstance(AES_TRANSFORMATION);
+                    } catch (final NoSuchAlgorithmException | NoSuchPaddingException e) {
+                        throw new InvalidKeyException("AES/ECB/NoPadding cipher unavailable", e);
+                    }
+
+                    final SecretKeySpec cryptKey = new SecretKeySpec(rkey, 0, AES_BLOCK_SIZE, "AES");
+                    mEncryptCipher.init(Cipher.ENCRYPT_MODE, cryptKey);
+                    mDecryptCipher.init(Cipher.DECRYPT_MODE, cryptKey);
+                    mDecryptEncCipher.init(Cipher.ENCRYPT_MODE, cryptKey);
+                }
 
                 mLastGoodStart = System.nanoTime();
                 mInit = true;
@@ -343,6 +393,14 @@ public class CryptState {
 
     private void ocbDecrypt(byte[] encrypted, int srcOffset, byte[] plain, int plainLength, byte[] nonce, byte[] tag)
             throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
+        final long nativeHandle = mNativeHandle;
+        if (nativeHandle != 0L) {
+            if (!OcbAes128Native.ocbDecrypt(nativeHandle, nonce, encrypted, srcOffset, plainLength, plain, tag)) {
+                throw new IllegalBlockSizeException("Native OCB-AES128 decrypt failed");
+            }
+            return;
+        }
+
         final byte[] checksum = mDecChecksum;
         final byte[] tmp = mDecTmp;
         final byte[] delta = mDecDelta;
@@ -425,6 +483,14 @@ public class CryptState {
 
     private void ocbEncrypt(byte[] plain, byte[] encrypted, int encOffset, int plainLength, byte[] nonce, byte[] tag)
             throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
+        final long nativeHandle = mNativeHandle;
+        if (nativeHandle != 0L) {
+            if (!OcbAes128Native.ocbEncrypt(nativeHandle, nonce, plain, plainLength, encrypted, encOffset, tag)) {
+                throw new IllegalBlockSizeException("Native OCB-AES128 encrypt failed");
+            }
+            return;
+        }
+
         final byte[] checksum = mEncChecksum;
         final byte[] tmp = mEncTmp;
         final byte[] delta = mEncDelta;

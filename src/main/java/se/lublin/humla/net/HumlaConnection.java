@@ -750,6 +750,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
             mPingExecutorService.shutdownNow();
             mPingExecutorService = null;
         }
+        mCryptState.close();
     }
 
     /**

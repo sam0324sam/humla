@@ -70,6 +70,19 @@ android {
 
     sourceSets.main.jniLibs.srcDirs = ['src/main/jniLibs/']
     sourceSets.main.jni.srcDirs = [] // Disable NDK build support until it supports multiple modules.
+    sourceSets.test.java.srcDir rootProject.file('rust/ocb-aes128-ref/src/main/java')
+
+    testOptions {
+        unitTests.all {
+            def rustReleaseDir = rootProject.file('rust/ocb-aes128-rs/target/release')
+            if (rustReleaseDir.exists()) {
+                systemProperty 'java.library.path', rustReleaseDir.absolutePath
+            }
+            testLogging {
+                showStandardStreams = true
+            }
+        }
+    }
 
     // Need to enable this when defaultConfig below contains some custom BuildConfig
     buildFeatures {
@@ -79,7 +92,7 @@ android {
     defaultConfig {
         testApplicationId "se.lublin.humla.test"
         testInstrumentationRunner "android.test.InstrumentationTestRunner"
-        minSdkVersion 21
+        minSdkVersion 26
         targetSdk 36
 
 //        ndk {

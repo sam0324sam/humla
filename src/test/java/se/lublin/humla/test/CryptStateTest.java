@@ -2,15 +2,19 @@ package se.lublin.humla.test;
 
 import junit.framework.TestCase;
 
+import java.io.File;
 import java.util.Arrays;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 
 import se.lublin.humla.net.CryptState;
+import se.lublin.humla.net.OcbAes128Core;
+import se.lublin.humla.net.OcbAes128Native;
 
 /**
  * Unit tests for {@link CryptState} OCB-AES128 encryption, decryption,
+ * Rust fast-JNI equivalence with Java JCA and {@link OcbAes128Core},
  * out-of-order replay detection, unsigned-byte loss accounting, resync, and TX/RX concurrency.
  */
 public class CryptStateTest extends TestCase {
@@ -21,9 +25,265 @@ public class CryptStateTest extends TestCase {
         return b;
     }
 
+    private static int[] toUnsignedInts(byte[] src) {
+        int[] out = new int[src.length];
+        for (int i = 0; i < src.length; i++) {
+            out[i] = src[i] & 0xFF;
+        }
+        return out;
+    }
+
+    private static byte[] toByteSlice(int[] src, int offset, int len) {
+        byte[] out = new byte[len];
+        for (int i = 0; i < len; i++) {
+            out[i] = (byte) src[offset + i];
+        }
+        return out;
+    }
+
     private static void initPair(CryptState client, CryptState server, byte[] key, byte[] clientNonce, byte[] serverNonce) throws Exception {
         client.setKeys(key, clientNonce, serverNonce);
         server.setKeys(key, serverNonce, clientNonce);
+    }
+
+    private static boolean hasRustLibraryOnPath() {
+        String libPath = System.getProperty("java.library.path", "");
+        if (libPath.isEmpty()) {
+            return false;
+        }
+        String mapped = System.mapLibraryName("ocb_aes128_rs");
+        for (String dir : libPath.split(File.pathSeparator)) {
+            if (!dir.isEmpty() && new File(dir, mapped).isFile()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void testNativeRustLibraryLoadedInJvmTests() throws Exception {
+        if (!hasRustLibraryOnPath()) {
+            return;
+        }
+        assertTrue("Expected OcbAes128Native to load when java.library.path contains native library",
+                OcbAes128Native.isAvailable());
+        CryptState cs = new CryptState(true);
+        try {
+            cs.setKeys(makeBytes(16, 501), makeBytes(16, 502), makeBytes(16, 503));
+            assertTrue("CryptState should enable native Rust backend", cs.isNativeEnabled());
+        } finally {
+            cs.close();
+        }
+    }
+
+    public void testThreeWayBitExactEquivalence() throws Exception {
+        byte[] key = makeBytes(16, 701);
+        byte[] nonce = makeBytes(16, 702);
+        // Ensure high bits 0x80..0xFF are exercised in key and nonce
+        key[0] = (byte) 0x80;
+        key[15] = (byte) 0xFF;
+        nonce[0] = (byte) 0xFE;
+        nonce[15] = (byte) 0x81;
+
+        CryptState javaState = new CryptState(false);
+        CryptState rustState = new CryptState(true);
+        javaState.setKeys(key, nonce, nonce);
+        rustState.setKeys(key, nonce, nonce);
+
+        try {
+            int[] lengths = {0, 1, 5, 15, 16, 17, 31, 32, 33, 64, 128, 512};
+            for (int len : lengths) {
+                byte[] plain = makeBytes(len, 800 + len);
+                if (len > 0) {
+                    plain[0] = (byte) 0xFF;
+                    plain[len - 1] = (byte) 0x80;
+                }
+
+                // 1. Pure Java FIPS-197 reference
+                int[] refEncOut = OcbAes128Core.ocbEncrypt(
+                        toUnsignedInts(key), toUnsignedInts(nonce), toUnsignedInts(plain));
+                byte[] refCipher = toByteSlice(refEncOut, 0, len);
+                byte[] refTag = toByteSlice(refEncOut, len, CryptState.AES_BLOCK_SIZE);
+
+                // 2. Java JCA CryptState
+                byte[] javaCipher = new byte[len];
+                byte[] javaTag = new byte[CryptState.AES_BLOCK_SIZE];
+                javaState.ocbEncrypt(plain, javaCipher, len, nonce, javaTag);
+                assertTrue("JCA cipher mismatch vs OcbAes128Core at len=" + len,
+                        Arrays.equals(refCipher, javaCipher));
+                assertTrue("JCA tag mismatch vs OcbAes128Core at len=" + len,
+                        Arrays.equals(refTag, javaTag));
+
+                // 3. Rust fast-JNI CryptState (or fallback if native not present)
+                byte[] rustCipher = new byte[len];
+                byte[] rustTag = new byte[CryptState.AES_BLOCK_SIZE];
+                rustState.ocbEncrypt(plain, rustCipher, len, nonce, rustTag);
+                assertTrue("Rust cipher mismatch vs OcbAes128Core at len=" + len,
+                        Arrays.equals(refCipher, rustCipher));
+                assertTrue("Rust tag mismatch vs OcbAes128Core at len=" + len,
+                        Arrays.equals(refTag, rustTag));
+
+                // 4. Three-way decrypt equivalence
+                int[] refDecOut = OcbAes128Core.ocbDecrypt(
+                        toUnsignedInts(key), toUnsignedInts(nonce), toUnsignedInts(refCipher));
+                byte[] refPlain = toByteSlice(refDecOut, 0, len);
+                byte[] refDecTag = toByteSlice(refDecOut, len, CryptState.AES_BLOCK_SIZE);
+                assertTrue(Arrays.equals(plain, refPlain));
+                assertTrue(Arrays.equals(refTag, refDecTag));
+
+                byte[] javaPlain = new byte[len];
+                byte[] javaDecTag = new byte[CryptState.AES_BLOCK_SIZE];
+                javaState.ocbDecrypt(refCipher, javaPlain, nonce, javaDecTag);
+                assertTrue(Arrays.equals(plain, javaPlain));
+                assertTrue(Arrays.equals(refTag, javaDecTag));
+
+                byte[] rustPlain = new byte[len];
+                byte[] rustDecTag = new byte[CryptState.AES_BLOCK_SIZE];
+                rustState.ocbDecrypt(refCipher, rustPlain, nonce, rustDecTag);
+                assertTrue(Arrays.equals(plain, rustPlain));
+                assertTrue(Arrays.equals(refTag, rustDecTag));
+            }
+
+            // 5. Full packet-level Rust <-> Java cross-decryption
+            byte[] cNonce = makeBytes(16, 710);
+            byte[] sNonce = makeBytes(16, 711);
+            CryptState rustClient = new CryptState(true);
+            CryptState javaServer = new CryptState(false);
+            CryptState javaClient = new CryptState(false);
+            CryptState rustServer = new CryptState(true);
+            initPair(rustClient, javaServer, key, cNonce, sNonce);
+            initPair(javaClient, rustServer, key, cNonce, sNonce);
+            try {
+                for (int len : lengths) {
+                    byte[] msg = makeBytes(len, 900 + len);
+                    byte[] encFromRust = rustClient.encrypt(msg, msg.length);
+                    byte[] decByJava = javaServer.decrypt(encFromRust, encFromRust.length);
+                    assertNotNull("Java failed to decrypt Rust packet at len=" + len, decByJava);
+                    assertTrue(Arrays.equals(msg, decByJava));
+
+                    byte[] encFromJava = javaClient.encrypt(msg, msg.length);
+                    byte[] decByRust = rustServer.decrypt(encFromJava, encFromJava.length);
+                    assertNotNull("Rust failed to decrypt Java packet at len=" + len, decByRust);
+                    assertTrue(Arrays.equals(msg, decByRust));
+                }
+            } finally {
+                rustClient.close();
+                javaServer.close();
+                javaClient.close();
+                rustServer.close();
+            }
+        } finally {
+            javaState.close();
+            rustState.close();
+        }
+    }
+
+    public void testRekeyAndCloseLifecycle() throws Exception {
+        CryptState client = new CryptState(true);
+        CryptState server = new CryptState(true);
+        byte[] k1 = makeBytes(16, 1101);
+        byte[] k2 = makeBytes(16, 1102);
+        byte[] ivA = makeBytes(16, 1103);
+        byte[] ivB = makeBytes(16, 1104);
+
+        try {
+            initPair(client, server, k1, ivA, ivB);
+            assertTrue(client.isValid());
+            byte[] p1 = "first-key".getBytes();
+            byte[] e1 = client.encrypt(p1, p1.length);
+            assertTrue(Arrays.equals(p1, server.decrypt(e1, e1.length)));
+
+            // Rekey directly without closing first
+            initPair(client, server, k2, ivB, ivA);
+            assertNull("Old key ciphertext must be rejected after rekey", server.decrypt(e1, e1.length));
+            byte[] p2 = "second-key".getBytes();
+            byte[] e2 = client.encrypt(p2, p2.length);
+            assertTrue(Arrays.equals(p2, server.decrypt(e2, e2.length)));
+
+            // Close (idempotent) then re-initialize
+            client.close();
+            client.close();
+            assertFalse(client.isValid());
+            assertFalse(client.isNativeEnabled());
+            assertNull(client.decrypt(e2, e2.length));
+
+            client.setKeys(k2, ivB, ivA);
+            server.setKeys(k2, ivA, ivB);
+            assertTrue(client.isValid());
+            byte[] p3 = "reinitialized".getBytes();
+            byte[] e3 = client.encrypt(p3, p3.length);
+            assertTrue(Arrays.equals(p3, server.decrypt(e3, e3.length)));
+        } finally {
+            client.close();
+            server.close();
+        }
+    }
+
+    public void testRustVsJavaThroughputBenchmark() throws Exception {
+        if (!OcbAes128Native.isAvailable()) {
+            return;
+        }
+        byte[] key = makeBytes(16, 1201);
+        byte[] cNonce = makeBytes(16, 1202);
+        byte[] sNonce = makeBytes(16, 1203);
+
+        for (int payloadLen : new int[] {128, 512}) {
+            byte[] plain = makeBytes(payloadLen, 1300 + payloadLen);
+
+            CryptState javaTx = new CryptState(false);
+            CryptState javaRx = new CryptState(false);
+            initPair(javaTx, javaRx, key, cNonce, sNonce);
+
+            CryptState rustTx = new CryptState(true);
+            CryptState rustRx = new CryptState(true);
+            initPair(rustTx, rustRx, key, cNonce, sNonce);
+
+            try {
+                assertTrue(rustTx.isNativeEnabled());
+                assertFalse(javaTx.isNativeEnabled());
+
+                final int warmup = 2000;
+                final int iters = 10000;
+                for (int i = 0; i < warmup; i++) {
+                    byte[] ej = javaTx.encrypt(plain, plain.length);
+                    byte[] dj = javaRx.decrypt(ej, ej.length);
+                    assertNotNull(dj);
+                    byte[] er = rustTx.encrypt(plain, plain.length);
+                    byte[] dr = rustRx.decrypt(er, er.length);
+                    assertNotNull(dr);
+                }
+
+                long t0 = System.nanoTime();
+                byte[] lastJava = null;
+                for (int i = 0; i < iters; i++) {
+                    byte[] enc = javaTx.encrypt(plain, plain.length);
+                    lastJava = javaRx.decrypt(enc, enc.length);
+                }
+                long javaNs = System.nanoTime() - t0;
+                assertTrue(Arrays.equals(plain, lastJava));
+
+                long t1 = System.nanoTime();
+                byte[] lastRust = null;
+                for (int i = 0; i < iters; i++) {
+                    byte[] enc = rustTx.encrypt(plain, plain.length);
+                    lastRust = rustRx.decrypt(enc, enc.length);
+                }
+                long rustNs = System.nanoTime() - t1;
+                assertTrue(Arrays.equals(plain, lastRust));
+
+                double speedup = (double) javaNs / (double) Math.max(1L, rustNs);
+                System.out.printf(
+                        "[CryptStateBench] payload=%dB iters=%d | Java JCA=%.2f ms (%d ns/pair) | Rust fast-JNI=%.2f ms (%d ns/pair) | speedup=%.2fx%n",
+                        payloadLen, iters,
+                        javaNs / 1_000_000.0, javaNs / iters,
+                        rustNs / 1_000_000.0, rustNs / iters,
+                        speedup);
+            } finally {
+                javaTx.close();
+                javaRx.close();
+                rustTx.close();
+                rustRx.close();
+            }
+        }
     }
 
     public void testEncryptDecryptRoundTripVariousLengths() throws Exception {
