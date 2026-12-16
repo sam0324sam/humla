@@ -283,6 +283,10 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
                 }
             }
             mTalking = false;
+            // Immediately stop encoding and flush Opus Terminator packet before keeping mic ADC warm
+            NativeAudio.aaudioInputSetConfig(
+                    handle, false, mMuted, mTargetId, mAmplitudeBoost,
+                    mEncodeListener.getActiveNativeUdpHandle());
             mEncodeListener.onTalkingStateChanged(false);
             if (mHalfDuplex && mAudioManager != null && mHalfDuplexStreamMuted) {
                 mAudioManager.setStreamMute(getAudioStream(), false);
