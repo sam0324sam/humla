@@ -162,21 +162,36 @@ public class HumlaTCP extends HumlaNetworkThread {
                 });
             }
 
+            byte[] tunnelScratch = new byte[4096];
             while (mConnected && mRunning) {
                 final short messageType = mDataInput.readShort();
                 final int messageLength = mDataInput.readInt();
                 if (messageLength < 0 || messageLength > MAX_PACKET_SIZE) {
                     throw new IOException("Invalid TCP packet length: " + messageLength);
                 }
-                final byte[] data = new byte[messageLength];
-                mDataInput.readFully(data);
 
-                if (messageType < 0 || messageType >= MESSAGE_TYPES.length) {
+                final HumlaTCPMessageType tcpMessageType =
+                        (messageType >= 0 && messageType < MESSAGE_TYPES.length)
+                                ? MESSAGE_TYPES[messageType]
+                                : null;
+
+                final byte[] data;
+                if (tcpMessageType == HumlaTCPMessageType.UDPTunnel) {
+                    if (tunnelScratch.length < messageLength) {
+                        tunnelScratch = new byte[messageLength];
+                    }
+                    mDataInput.readFully(tunnelScratch, 0, messageLength);
+                    data = tunnelScratch;
+                } else {
+                    data = new byte[messageLength];
+                    mDataInput.readFully(data);
+                }
+
+                if (tcpMessageType == null) {
                     Log.w(TAG, "Got unsupported messageType: " + messageType);
                     continue;
                 }
 
-                final HumlaTCPMessageType tcpMessageType = MESSAGE_TYPES[messageType];
                 final TCPConnectionListener listener = mListener;
                 if (listener != null) {
                     if (tcpMessageType == HumlaTCPMessageType.UDPTunnel) {

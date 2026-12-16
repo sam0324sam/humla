@@ -17,6 +17,8 @@
 
 package se.lublin.humla.protocol;
 
+import java.util.Arrays;
+
 import se.lublin.humla.net.HumlaUDPMessageType;
 
 /**
@@ -28,9 +30,15 @@ public interface HumlaUDPMessageListener {
     public void messageUDPPing(byte[] data);
     public void messageVoiceData(byte[] data, HumlaUDPMessageType messageType);
 
+    default void messageVoiceData(byte[] data, int length, HumlaUDPMessageType messageType) {
+        messageVoiceData(length == data.length ? data : Arrays.copyOf(data, length), messageType);
+    }
+
     public static class Stub implements HumlaUDPMessageListener {
 
         public void messageUDPPing(byte[] data) {}
         public void messageVoiceData(byte[] data, HumlaUDPMessageType messageType) {}
+        @Override
+        public void messageVoiceData(byte[] data, int length, HumlaUDPMessageType messageType) {}
     }
 }

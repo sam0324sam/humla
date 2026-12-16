@@ -371,7 +371,11 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
     }
 
     public void queueVoiceData(byte[] data, HumlaUDPMessageType messageType) {
-        if (!mRunning || data == null || data.length < 2) {
+        queueVoiceData(data, data != null ? data.length : 0, messageType);
+    }
+
+    public void queueVoiceData(byte[] data, int length, HumlaUDPMessageType messageType) {
+        if (!mRunning || data == null || length < 2 || length > data.length) {
             return;
         }
 
@@ -381,7 +385,7 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
         int session;
         int seq;
         PacketBuffer dataBuffer;
-        if (NativeAudio.parseUdpVoiceHeader(data, data.length, mHeaderMetaScratch)) {
+        if (NativeAudio.parseUdpVoiceHeader(data, length, mHeaderMetaScratch)) {
             session = (int) mHeaderMetaScratch[0];
             seq = (int) mHeaderMetaScratch[1];
             int payloadOffset = (int) mHeaderMetaScratch[2];
@@ -389,9 +393,9 @@ public class AudioOutput implements Runnable, AudioOutputSpeech.TalkStateListene
             if (user == null || user.isLocalMuted()) {
                 return;
             }
-            dataBuffer = new PacketBuffer(data, payloadOffset, data.length - payloadOffset);
+            dataBuffer = new PacketBuffer(data, payloadOffset, length - payloadOffset);
         } else {
-            PacketBuffer pds = new PacketBuffer(data, data.length);
+            PacketBuffer pds = new PacketBuffer(data, length);
             pds.skip(1);
             session = (int) pds.readLong();
             User user = mListener.getUser(session);

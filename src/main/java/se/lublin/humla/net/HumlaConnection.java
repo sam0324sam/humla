@@ -851,7 +851,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
         }
 
         if (type == HumlaTCPMessageType.UDPTunnel) {
-            onUDPDataReceived(data);
+            onUDPDataReceived(data, length);
             return;
         }
 
@@ -917,7 +917,12 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
 
     @Override
     public void onUDPDataReceived(byte[] data) {
-        if (data == null || data.length == 0) {
+        onUDPDataReceived(data, data != null ? data.length : 0);
+    }
+
+    @Override
+    public void onUDPDataReceived(byte[] data, int length) {
+        if (data == null || length <= 0 || length > data.length) {
             return;
         }
         if (mServerVersion == 0x10202) applyLegacyCodecWorkaround(data);
@@ -926,7 +931,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
         HumlaUDPMessageType udpDataType = UDP_MESSAGE_TYPES[dataType];
 
         for (HumlaUDPMessageListener handler : mUDPHandlers) {
-            broadcastUDPMessage(handler, data, udpDataType);
+            broadcastUDPMessage(handler, data, length, udpDataType);
         }
     }
 
@@ -1118,6 +1123,10 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
     }
 
     public final void broadcastUDPMessage(HumlaUDPMessageListener handler, byte[] data, HumlaUDPMessageType messageType) {
+        broadcastUDPMessage(handler, data, data != null ? data.length : 0, messageType);
+    }
+
+    public final void broadcastUDPMessage(HumlaUDPMessageListener handler, byte[] data, int length, HumlaUDPMessageType messageType) {
         switch (messageType) {
             case UDPPing:
                 handler.messageUDPPing(data);
@@ -1126,7 +1135,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
             case UDPVoiceSpeex:
             case UDPVoiceCELTBeta:
             case UDPVoiceOpus:
-                handler.messageVoiceData(data, messageType);
+                handler.messageVoiceData(data, length, messageType);
                 break;
         }
     }

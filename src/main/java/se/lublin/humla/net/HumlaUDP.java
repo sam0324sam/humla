@@ -64,6 +64,8 @@ public class HumlaUDP implements Runnable {
 
     /** Bounded queue of outgoing packets to be sent (drops oldest voice packet when congested). */
     private final BlockingQueue<DatagramPacket> mSendQueue;
+    private final BlockingQueue<DatagramPacket> mFreePackets;
+    private final byte[] mDecryptScratch = new byte[BUFFER_SIZE];
 
     /**
      * Sets up a new UDP connection context.
@@ -77,6 +79,10 @@ public class HumlaUDP implements Runnable {
         mListener = listener;
         mCallbackHandler = callbackHandler;
         mSendQueue = new ArrayBlockingQueue<>(SEND_QUEUE_CAPACITY);
+        mFreePackets = new ArrayBlockingQueue<>(SEND_QUEUE_CAPACITY);
+        for (int i = 0; i < SEND_QUEUE_CAPACITY; i++) {
+            mFreePackets.offer(new DatagramPacket(new byte[BUFFER_SIZE], BUFFER_SIZE));
+        }
     }
 
     public void connect(@NotNull String host, int port) {
@@ -131,6 +137,7 @@ public class HumlaUDP implements Runnable {
 
             final DatagramPacket packet = new DatagramPacket(new byte[BUFFER_SIZE], BUFFER_SIZE);
             while (mConnected && !mStopping) {
+                packet.setLength(BUFFER_SIZE);
                 socket.receive(packet);
                 final byte[] data = packet.getData();
                 final int length = packet.getLength();
@@ -146,12 +153,12 @@ public class HumlaUDP implements Runnable {
                 }
 
                 try {
-                    final byte[] buffer = mCryptState.decrypt(data, length);
+                    final int plainLength = mCryptState.decryptInto(data, length, mDecryptScratch);
 
                     if (mListener != null) {
-                        if (buffer != null) {
+                        if (plainLength >= 0) {
                             // Direct dispatch on the AUDIO-priority UDP thread (bypasses UI Main Thread queue)
-                            mListener.onUDPDataReceived(buffer);
+                            mListener.onUDPDataReceived(mDecryptScratch, plainLength);
                         } else if (mCryptState.getLastGoodElapsed() > 5_000_000L &&
                                 mCryptState.getLastRequestElapsed() > 5_000_000L) {
                             mCryptState.resetLastRequestTime();
@@ -185,12 +192,19 @@ public class HumlaUDP implements Runnable {
                 outgoingConsumerThread.interrupt();
             }
 
-            mSendQueue.clear();
+            drainQueueToPool();
 
             DatagramSocket socket = mUDPSocket;
             if (socket != null) {
                 socket.close();
             }
+        }
+    }
+
+    private void drainQueueToPool() {
+        DatagramPacket stale;
+        while ((stale = mSendQueue.poll()) != null) {
+            mFreePackets.offer(stale);
         }
     }
 
@@ -203,21 +217,35 @@ public class HumlaUDP implements Runnable {
             return;
         }
         InetAddress host = mResolvedHost;
-        if (host == null) {
+        if (host == null || length + 4 > BUFFER_SIZE) {
             return;
         }
 
+        DatagramPacket packet = mFreePackets.poll();
+        if (packet == null) {
+            packet = mSendQueue.poll();
+            if (packet == null) {
+                packet = new DatagramPacket(new byte[BUFFER_SIZE], BUFFER_SIZE);
+            }
+        }
+
         try {
-            byte[] encryptedData = mCryptState.encrypt(data, length);
-            final DatagramPacket packet = new DatagramPacket(encryptedData, encryptedData.length);
+            int encryptedLen = mCryptState.encryptInto(data, length, packet.getData());
+            packet.setLength(encryptedLen);
             packet.setAddress(host);
             packet.setPort(mPort);
             // Bounded send queue: if full, drop oldest stale voice packet rather than growing unboundedly
             if (!mSendQueue.offer(packet)) {
-                mSendQueue.poll();
-                mSendQueue.offer(packet);
+                DatagramPacket dropped = mSendQueue.poll();
+                if (dropped != null) {
+                    mFreePackets.offer(dropped);
+                }
+                if (!mSendQueue.offer(packet)) {
+                    mFreePackets.offer(packet);
+                }
             }
         } catch (BadPaddingException | IllegalBlockSizeException | ShortBufferException e) {
+            mFreePackets.offer(packet);
             Log.w(TAG, "Failed encrypting outgoing UDP packet", e);
         }
     }
@@ -240,6 +268,9 @@ public class HumlaUDP implements Runnable {
      */
     public interface UDPConnectionListener {
         void onUDPDataReceived(byte[] data);
+        default void onUDPDataReceived(byte[] data, int length) {
+            onUDPDataReceived(data != null && length == data.length ? data : java.util.Arrays.copyOf(data, length));
+        }
         void onUDPConnectionError(Exception e);
         void resyncCryptState();
     }
@@ -265,8 +296,12 @@ public class HumlaUDP implements Runnable {
             while (!mStopping && !Thread.currentThread().isInterrupted()) {
                 try {
                     DatagramPacket packet = mQueue.take();
-                    mSocket.send(packet);
-                    consecutiveErrors = 0;
+                    try {
+                        mSocket.send(packet);
+                        consecutiveErrors = 0;
+                    } finally {
+                        mFreePackets.offer(packet);
+                    }
                 } catch (IOException e) {
                     if (mStopping) {
                         break;

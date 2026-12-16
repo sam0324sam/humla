@@ -370,6 +370,20 @@ public final class NativeAudio {
             }
         }
 
+        public int decodeFloat(byte[] data, int offset, int inputSize, float[] output, int frameSize)
+                throws NativeAudioException {
+            if (mHandle == 0L) {
+                throw new NativeAudioException("Opus decoder already destroyed");
+            }
+            int result = (data == null || inputSize <= 0)
+                    ? opusDecodeFloat(mHandle, null, 0, 0, output, frameSize, 0)
+                    : opusDecodeFloat(mHandle, data, offset, inputSize, output, frameSize, 0);
+            if (result < 0) {
+                throw new NativeAudioException("Opus decoding failed with error: " + result);
+            }
+            return result;
+        }
+
         @Override
         public int decodeFloat(ByteBuffer input, int inputSize, float[] output, int frameSize)
                 throws NativeAudioException {
@@ -446,6 +460,20 @@ public final class NativeAudio {
             if (mHandle == 0L) {
                 throw new NativeAudioException("Speex decoder initialization failed");
             }
+        }
+
+        public int decodeFloat(byte[] data, int offset, int inputSize, float[] output, int frameSize)
+                throws NativeAudioException {
+            if (mHandle == 0L) {
+                throw new NativeAudioException("Opus decoder already destroyed");
+            }
+            int result = (data == null || inputSize <= 0)
+                    ? opusDecodeFloat(mHandle, null, 0, 0, output, frameSize, 0)
+                    : opusDecodeFloat(mHandle, data, offset, inputSize, output, frameSize, 0);
+            if (result < 0) {
+                throw new NativeAudioException("Opus decoding failed with error: " + result);
+            }
+            return result;
         }
 
         @Override

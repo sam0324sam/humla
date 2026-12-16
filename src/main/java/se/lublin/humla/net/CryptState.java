@@ -271,19 +271,32 @@ public class CryptState {
      * @param length The length of the source array.
      */
     public byte[] decrypt(final byte[] source, final int length) throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
-        if (source == null || length < 4 || !mInit) {
+        if (source == null || length < 4) {
             mRxDecryptErrors.incrementAndGet();
             return null;
+        }
+        final byte[] dst = new byte[length - 4];
+        return decryptInto(source, length, dst) >= 0 ? dst : null;
+    }
+
+    /**
+     * Zero-allocation decryption into {@code dst}.
+     * @return decrypted payload length (>= 0), or -1 if invalid/corrupted.
+     */
+    public int decryptInto(final byte[] source, final int length, final byte[] dst)
+            throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
+        if (source == null || dst == null || length < 4 || dst.length < length - 4 || !mInit) {
+            mRxDecryptErrors.incrementAndGet();
+            return -1;
         }
 
         synchronized (mDecryptLock) {
             if (!mInit) {
                 mRxDecryptErrors.incrementAndGet();
-                return null;
+                return -1;
             }
 
             final int plainLength = length - 4;
-            final byte[] dst = new byte[plainLength];
 
             final byte[] saveiv = mDecSaveIV;
             final int ivbyte = source[0] & 0xFF;
@@ -309,7 +322,7 @@ public class CryptState {
                     }
                 } else {
                     mRxDecryptErrors.incrementAndGet();
-                    return null;
+                    return -1;
                 }
             } else {
                 // This is either out of order or a repeat.
@@ -352,13 +365,13 @@ public class CryptState {
                     }
                 } else {
                     mRxDecryptErrors.incrementAndGet();
-                    return null;
+                    return -1;
                 }
 
                 if (mDecryptHistory[mDecryptIV[0] & 0xFF] == mDecryptIV[1]) {
                     System.arraycopy(saveiv, 0, mDecryptIV, 0, AES_BLOCK_SIZE);
                     mRxDecryptErrors.incrementAndGet();
-                    return null;
+                    return -1;
                 }
             }
 
@@ -367,7 +380,7 @@ public class CryptState {
             if (tag[0] != source[1] || tag[1] != source[2] || tag[2] != source[3]) {
                 System.arraycopy(saveiv, 0, mDecryptIV, 0, AES_BLOCK_SIZE);
                 mRxDecryptErrors.incrementAndGet();
-                return null;
+                return -1;
             }
             mDecryptHistory[mDecryptIV[0] & 0xFF] = mDecryptIV[1];
 
@@ -380,7 +393,7 @@ public class CryptState {
             mUiLost += lost;
 
             mLastGoodStart = System.nanoTime();
-            return dst;
+            return plainLength;
         }
     }
 
@@ -452,6 +465,20 @@ public class CryptState {
 
     public byte[] encrypt(final byte[] source, final int length)
             throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
+        final byte[] dst = new byte[length + 4];
+        encryptInto(source, length, dst);
+        return dst;
+    }
+
+    /**
+     * Zero-allocation encryption into {@code dst}.
+     * @return encrypted packet length ({@code length + 4}).
+     */
+    public int encryptInto(final byte[] source, final int length, final byte[] dst)
+            throws BadPaddingException, IllegalBlockSizeException, ShortBufferException {
+        if (dst == null || dst.length < length + 4) {
+            throw new ShortBufferException("Destination buffer too small");
+        }
         synchronized (mEncryptLock) {
             final byte[] tag = mEncTag;
 
@@ -462,7 +489,6 @@ public class CryptState {
                 }
             }
 
-            final byte[] dst = new byte[length + 4];
             ocbEncrypt(source, dst, 4, length, mEncryptIV, tag);
 
             dst[0] = mEncryptIV[0];
@@ -470,7 +496,7 @@ public class CryptState {
             dst[2] = tag[1];
             dst[3] = tag[2];
 
-            return dst;
+            return length + 4;
         }
     }
 

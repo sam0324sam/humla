@@ -72,6 +72,9 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
     private final byte[] mGetBuffer = new byte[4096];
     private final int[] mGetMeta = new int[2];
     private byte[] mOpusHeaderScratch = new byte[1024];
+    private int mPendingOpusOffset = 0;
+    private int mPendingOpusSize = 0;
+    private final Result mReusableResult;
     private TalkState mLastReportedTalkState = null;
 
     // Lightweight RX quality counters (logged once on destroy to distinguish network vs mic issues)
@@ -117,6 +120,7 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
 
         mBuffer = new float[mAudioBufferSize * 2]; // Make initial buffer size larger so we can save performance by not resizing at runtime.
         mOut = new float[mAudioBufferSize];
+        mReusableResult = new Result(this, mBuffer);
         mFadeIn = new float[AudioHandler.FRAME_SIZE];
         mFadeOut = new float[AudioHandler.FRAME_SIZE];
 
@@ -229,7 +233,7 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
     @Override
     public Result call() throws Exception {
         if (mDestroyed.get()) {
-            return new Result(this, false, mBuffer, 0);
+            return mReusableResult.set(false, mBuffer, 0);
         }
 
         if (mBufferFilled - mLastConsume > 0) {
@@ -244,14 +248,14 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
         mLastConsume = mRequestedSamples;
 
         if (mBufferFilled >= mRequestedSamples) {
-            return new Result(this, mLastAlive, mBuffer, mBufferFilled);
+            return mReusableResult.set(mLastAlive, mBuffer, mBufferFilled);
         }
 
         boolean nextAlive = mLastAlive;
 
         while (mBufferFilled < mRequestedSamples) {
             if (mDestroyed.get()) {
-                return new Result(this, false, mBuffer, 0);
+                return mReusableResult.set(false, mBuffer, 0);
             }
 
             int decodedSamples = AudioHandler.FRAME_SIZE;
@@ -264,7 +268,7 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                 float availPackets;
                 synchronized (mJitterLock) {
                     if (mDestroyed.get() || mJitterHandle == 0L) {
-                        return new Result(this, false, mBuffer, 0);
+                        return mReusableResult.set(false, mBuffer, 0);
                     }
                     ts = NativeAudio.jitterBufferGetPointerTimestamp(mJitterHandle);
                     int availCount = NativeAudio.jitterBufferCtlGetInt(
@@ -286,14 +290,14 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                     }
                 }
 
-                if (mFrames.isEmpty()) {
+                if (mFrames.isEmpty() && mPendingOpusSize == 0) {
                     int result;
                     int packetLength = 0;
                     int packetUserData = 0;
 
                     synchronized (mJitterLock) {
                         if (mDestroyed.get() || mJitterHandle == 0L) {
-                            return new Result(this, false, mBuffer, 0);
+                            return mReusableResult.set(false, mBuffer, 0);
                         }
                         mGetMeta[0] = 0;
                         mGetMeta[1] = 0;
@@ -309,22 +313,16 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
 
                     if (result == NativeAudio.JITTER_BUFFER_OK) {
                         if (packetLength >= 0 && packetLength <= mGetBuffer.length) {
-                            PacketBuffer pb = new PacketBuffer(mGetBuffer, packetLength);
-
                             mOkPackets++;
                             mMissCount = 0;
                             ucFlags = packetUserData;
 
                             mHasTerminator = false;
-                            try {
-                                if (mCodec == HumlaUDPMessageType.UDPVoiceOpus) {
-                                    long header = pb.readLong();
-                                    int size = (int) (header & ((1 << 13) - 1));
-                                    mHasTerminator = (header & (1 << 13)) > 0;
-
-                                    ByteBuffer audioData = pb.bufferBlock(size);
-                                    mFrames.add(audioData);
-                                } else {
+                            if (mCodec == HumlaUDPMessageType.UDPVoiceOpus) {
+                                parseOpusJitterPacket(packetLength);
+                            } else {
+                                PacketBuffer pb = new PacketBuffer(mGetBuffer, packetLength);
+                                try {
                                     int header;
                                     do {
                                         header = pb.next();
@@ -335,9 +333,9 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                                             mHasTerminator = true;
                                         }
                                     } while ((header & 0x80) > 0);
+                                } catch (BufferOverflowException | BufferUnderflowException e) {
+                                    Log.w(TAG, "Failed parsing jitter buffer packet", e);
                                 }
-                            } catch (BufferOverflowException | BufferUnderflowException e) {
-                                Log.w(TAG, "Failed parsing jitter buffer packet", e);
                             }
 
                             if (availPackets >= mUser.getAverageAvailable()) {
@@ -366,12 +364,35 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                 try {
                     long decodeStartNs = System.nanoTime();
                     boolean decoded = false;
-                    if (!mFrames.isEmpty()) {
+                    if (mPendingOpusSize > 0 && mDecoder instanceof NativeAudio.OpusDecoder) {
+                        int offset = mPendingOpusOffset;
+                        int size = mPendingOpusSize;
+                        mPendingOpusOffset = 0;
+                        mPendingOpusSize = 0;
+                        synchronized (mDecoderLock) {
+                            if (mDestroyed.get() || mDecoder == null) {
+                                return mReusableResult.set(false, mBuffer, 0);
+                            }
+                            decodedSamples = ((NativeAudio.OpusDecoder) mDecoder)
+                                    .decodeFloat(mGetBuffer, offset, size, mOut, mAudioBufferSize);
+                            decoded = true;
+                        }
+                        synchronized (mJitterLock) {
+                            if (mDestroyed.get() || mJitterHandle == 0L) {
+                                return mReusableResult.set(false, mBuffer, 0);
+                            }
+                            NativeAudio.jitterBufferUpdateDelay(mJitterHandle);
+                        }
+                        if (mHasTerminator) {
+                            mEndedByTerminator = true;
+                            nextAlive = false;
+                        }
+                    } else if (!mFrames.isEmpty()) {
                         ByteBuffer data = mFrames.poll();
 
                         synchronized (mDecoderLock) {
                             if (mDestroyed.get() || mDecoder == null) {
-                                return new Result(this, false, mBuffer, 0);
+                                return mReusableResult.set(false, mBuffer, 0);
                             }
                             decodedSamples = mDecoder.decodeFloat(data, data.limit(), mOut, mAudioBufferSize);
                             decoded = true;
@@ -380,7 +401,7 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                         if (mFrames.isEmpty()) {
                             synchronized (mJitterLock) {
                                 if (mDestroyed.get() || mJitterHandle == 0L) {
-                                    return new Result(this, false, mBuffer, 0);
+                                    return mReusableResult.set(false, mBuffer, 0);
                                 }
                                 NativeAudio.jitterBufferUpdateDelay(mJitterHandle);
                             }
@@ -393,7 +414,7 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
                     } else {
                         synchronized (mDecoderLock) {
                             if (mDestroyed.get() || mDecoder == null) {
-                                return new Result(this, false, mBuffer, 0);
+                                return mReusableResult.set(false, mBuffer, 0);
                             }
                             decodedSamples = mDecoder.decodeFloat(null, 0, mOut, AudioHandler.FRAME_SIZE);
                             decoded = true;
@@ -420,7 +441,7 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
 
                 synchronized (mJitterLock) {
                     if (mDestroyed.get() || mJitterHandle == 0L) {
-                        return new Result(this, false, mBuffer, 0);
+                        return mReusableResult.set(false, mBuffer, 0);
                     }
                     for (int i = decodedSamples / AudioHandler.FRAME_SIZE; i > 0; i--) {
                         NativeAudio.jitterBufferTick(mJitterHandle);
@@ -460,7 +481,47 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
         boolean tmp = mLastAlive;
         mLastAlive = nextAlive;
 
-        return new Result(this, tmp, mBuffer, mRequestedSamples);
+        return mReusableResult.set(tmp, mBuffer, mRequestedSamples);
+    }
+
+    /**
+     * Parses a Mumble Opus jitter packet header in-place from {@code mGetBuffer} with zero allocations.
+     */
+    private void parseOpusJitterPacket(int packetLength) {
+        if (packetLength <= 0) {
+            return;
+        }
+        int offset = 0;
+        int v = mGetBuffer[offset++] & 0xFF;
+        long header;
+        if ((v & 0x80) == 0x00) {
+            header = v & 0x7F;
+        } else if ((v & 0xC0) == 0x80) {
+            if (offset >= packetLength) return;
+            header = ((long) (v & 0x3F) << 8) | (mGetBuffer[offset++] & 0xFF);
+        } else if ((v & 0xE0) == 0xC0) {
+            if (offset + 1 >= packetLength) return;
+            header = ((long) (v & 0x1F) << 16)
+                    | ((long) (mGetBuffer[offset++] & 0xFF) << 8)
+                    | (mGetBuffer[offset++] & 0xFF);
+        } else if ((v & 0xF0) == 0xE0) {
+            if (offset + 2 >= packetLength) return;
+            header = ((long) (v & 0x0F) << 24)
+                    | ((long) (mGetBuffer[offset++] & 0xFF) << 16)
+                    | ((long) (mGetBuffer[offset++] & 0xFF) << 8)
+                    | (mGetBuffer[offset++] & 0xFF);
+        } else {
+            // Fallback to PacketBuffer only for rare 5/9-byte or negative headers
+            PacketBuffer pb = new PacketBuffer(mGetBuffer, packetLength);
+            header = pb.readLong();
+            offset = packetLength - pb.left();
+        }
+        int size = (int) (header & ((1 << 13) - 1));
+        mHasTerminator = (header & (1 << 13)) > 0;
+        if (size > 0 && offset + size <= packetLength) {
+            mPendingOpusOffset = offset;
+            mPendingOpusSize = size;
+        }
     }
 
     private static void updateEma(AtomicLong avg, long sampleUs) {
@@ -530,18 +591,20 @@ public class AudioOutputSpeech implements Callable<AudioOutputSpeech.Result> {
      */
     protected static class Result implements IAudioMixerSource<float[]> {
         private final AudioOutputSpeech mSpeechOutput;
-        private final boolean mAlive;
-        private final float[] mSamples;
-        private final int mNumSamples;
+        private boolean mAlive;
+        private float[] mSamples;
+        private int mNumSamples;
 
-        private Result(AudioOutputSpeech speechOutput,
-                       boolean alive,
-                       float[] samples,
-                       int numSamples) {
+        private Result(AudioOutputSpeech speechOutput, float[] samples) {
             mSpeechOutput = speechOutput;
+            mSamples = samples;
+        }
+
+        private Result set(boolean alive, float[] samples, int numSamples) {
             mAlive = alive;
             mSamples = samples;
             mNumSamples = numSamples;
+            return this;
         }
 
         public AudioOutputSpeech getSpeechOutput() {
