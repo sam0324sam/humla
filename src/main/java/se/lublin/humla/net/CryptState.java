@@ -102,6 +102,10 @@ public class CryptState {
         return mInit && mNativeHandle != 0L;
     }
 
+    public boolean isNativeSupported() {
+        return mPreferNative && OcbAes128Native.isAvailable();
+    }
+
     /**
      * Releases any native OCB-AES128 cipher handle and resets initialized state.
      */
@@ -151,6 +155,12 @@ public class CryptState {
     public byte[] getDecryptIV() {
         synchronized (mDecryptLock) {
             return Arrays.copyOf(mDecryptIV, AES_BLOCK_SIZE);
+        }
+    }
+
+    public byte[] getRawKeyCopy() {
+        synchronized (mEncryptLock) {
+            return Arrays.copyOf(mRawKey, AES_BLOCK_SIZE);
         }
     }
 

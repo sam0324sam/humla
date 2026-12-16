@@ -653,6 +653,7 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
                     mVoiceTargetId);
             mConnection.addTCPMessageHandlers(mAudioHandler);
             mConnection.addUDPMessageHandlers(mAudioHandler);
+            mConnection.setNativeRxMixerHandle(mAudioHandler.getOutputNativeRxHandle());
         } catch (AudioException e) {
             e.printStackTrace();
             onConnectionWarning(e.getMessage());
@@ -709,6 +710,7 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
         }
 
         if (mAudioHandler != null) {
+            mConnection.setNativeRxMixerHandle(0L);
             mAudioHandler.shutdown();
         }
 
@@ -795,6 +797,7 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
                     mVoiceTargetId);
             mConnection.addTCPMessageHandlers(mAudioHandler);
             mConnection.addUDPMessageHandlers(mAudioHandler);
+            mConnection.setNativeRxMixerHandle(mAudioHandler.getOutputNativeRxHandle());
         } catch (NotSynchronizedException e) {
             throw new RuntimeException("Attempted to create audio handler when not synchronized!");
         }

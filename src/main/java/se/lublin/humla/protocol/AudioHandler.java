@@ -221,6 +221,10 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
         }
     }
 
+    public long getOutputNativeRxHandle() {
+        return mOutput.getNativeRxHandle();
+    }
+
     public HumlaUDPMessageType getCodec() {
         return mCodec;
     }

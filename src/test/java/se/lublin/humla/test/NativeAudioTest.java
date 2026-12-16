@@ -291,4 +291,48 @@ public class NativeAudioTest {
         Assert.assertEquals(Short.MAX_VALUE, mixed[2]);
         Assert.assertEquals(-Short.MAX_VALUE, mixed[3]);
     }
+
+    @Test
+    public void rxMixerDecodesPacketAndEmitsTalkEventsViaJni() throws Exception {
+        Assume.assumeTrue("Native library mumla_native must be loaded", NativeAudio.isAvailable());
+
+        long rxHandle = NativeAudio.rxMixerCreate(AudioHandler.FRAME_SIZE * 2);
+        Assert.assertTrue(rxHandle != 0L);
+        try {
+            OpusEncoder fused = new OpusEncoder(
+                    AudioHandler.SAMPLE_RATE, 1, AudioHandler.FRAME_SIZE, 2, 32000, 1024, true);
+            try {
+                short[] frame = synthSine(AudioHandler.FRAME_SIZE, AudioHandler.SAMPLE_RATE, 440.0, 8000.0);
+                Assert.assertEquals(0, fused.encode(frame, AudioHandler.FRAME_SIZE));
+                Assert.assertTrue(fused.encode(frame, AudioHandler.FRAME_SIZE) > 2);
+                PacketBuffer pb = PacketBuffer.allocate(1024);
+                fused.getEncodedData(pb);
+                byte[] payload = new byte[pb.size()];
+                pb.rewind();
+                pb.readBytes(payload, 0, payload.length);
+
+                NativeAudio.rxMixerPushPacket(rxHandle, 9, 0, 0, payload, 0, payload.length);
+                short[] outPcm = new short[AudioHandler.FRAME_SIZE * 2];
+                int[] events = new int[32];
+                long[] stats = new long[2];
+                int eventCount = NativeAudio.rxMixerMixFrame(
+                        rxHandle, outPcm, outPcm.length, events, stats);
+                Assert.assertTrue(eventCount >= 1);
+                Assert.assertEquals(9, events[0]);
+                Assert.assertEquals(0, events[1]);
+                boolean nonZero = false;
+                for (short s : outPcm) {
+                    if (s != 0) {
+                        nonZero = true;
+                        break;
+                    }
+                }
+                Assert.assertTrue("Expected non-zero mixed PCM output", nonZero);
+            } finally {
+                fused.destroy();
+            }
+        } finally {
+            NativeAudio.rxMixerDestroy(rxHandle);
+        }
+    }
 }

@@ -35,7 +35,10 @@ import javax.crypto.BadPaddingException;
 import javax.crypto.IllegalBlockSizeException;
 import javax.crypto.ShortBufferException;
 
+import se.lublin.humla.audio.NativeAudio;
+
 /**
+ * UDP connection with native Rust UdpSocket + OCB-AES128 RX/TX fast path and zero-GC Java fallback.
  * Class to maintain and receive packets from the UDP connection to a Mumble server.
  */
 public class HumlaUDP implements Runnable {
@@ -66,6 +69,9 @@ public class HumlaUDP implements Runnable {
     private final BlockingQueue<DatagramPacket> mSendQueue;
     private final BlockingQueue<DatagramPacket> mFreePackets;
     private final byte[] mDecryptScratch = new byte[BUFFER_SIZE];
+    private volatile long mNativeUdpHandle = 0L;
+    private volatile long mNativeRxMixerHandle = 0L;
+    private final byte[] mPingScratch = new byte[64];
 
     /**
      * Sets up a new UDP connection context.
@@ -117,6 +123,23 @@ public class HumlaUDP implements Runnable {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
         Thread outgoingConsumerThread = null;
         try {
+            if (NativeAudio.isAvailable() && mCryptState.isNativeSupported()) {
+                long nativeHandle = NativeAudio.udpEngineConnect(mHost, mPort, mNativeRxMixerHandle);
+                if (nativeHandle != 0L) {
+                    mNativeUdpHandle = nativeHandle;
+                    syncCryptStateKeys();
+                    if (mStopping) {
+                        NativeAudio.udpEngineDisconnect(nativeHandle);
+                        mNativeUdpHandle = 0L;
+                        return;
+                    }
+                    mConnected = true;
+                    Log.i(TAG, "Created native Rust UDP engine (handle=" + nativeHandle + ")");
+                    runNativeEventLoop(nativeHandle);
+                    return;
+                }
+            }
+
             mResolvedHost = InetAddress.getByName(mHost);
             if (mStopping) {
                 return;
@@ -198,6 +221,64 @@ public class HumlaUDP implements Runnable {
             if (socket != null) {
                 socket.close();
             }
+            long nativeHandle = mNativeUdpHandle;
+            if (nativeHandle != 0L) {
+                mNativeUdpHandle = 0L;
+                NativeAudio.udpEngineDisconnect(nativeHandle);
+            }
+        }
+    }
+
+    private void runNativeEventLoop(long handle) {
+        while (mConnected && !mStopping) {
+            int evt = NativeAudio.udpEnginePollEvent(handle, mPingScratch, 250);
+            if (evt > 0) {
+                if (mListener != null) {
+                    mListener.onUDPDataReceived(mPingScratch, evt);
+                }
+            } else if (evt == -1) {
+                if (mListener != null) {
+                    mCallbackHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            mListener.resyncCryptState();
+                        }
+                    });
+                }
+            } else if (evt == -2) {
+                if (!mStopping) {
+                    reportConnectionError(new IOException("Native Rust UDP socket error"));
+                }
+                break;
+            } else if (evt == -3) {
+                break;
+            }
+        }
+    }
+
+    public void setNativeRxMixerHandle(long rxHandle) {
+        mNativeRxMixerHandle = rxHandle;
+        long udpHandle = mNativeUdpHandle;
+        if (udpHandle != 0L) {
+            NativeAudio.udpEngineSetRxMixer(udpHandle, rxHandle);
+        }
+    }
+
+    public void syncCryptStateKeys() {
+        long udpHandle = mNativeUdpHandle;
+        if (udpHandle != 0L && mCryptState.isValid()) {
+            NativeAudio.udpEngineSetCryptKeys(
+                    udpHandle,
+                    mCryptState.getRawKeyCopy(),
+                    mCryptState.getEncryptIV(),
+                    mCryptState.getDecryptIV());
+        }
+    }
+
+    public void setMutedSessions(int[] sessions, int count) {
+        long udpHandle = mNativeUdpHandle;
+        if (udpHandle != 0L) {
+            NativeAudio.udpEngineSetMutedSessions(udpHandle, sessions, count);
         }
     }
 
@@ -214,6 +295,11 @@ public class HumlaUDP implements Runnable {
             return;
         }
         if (!mConnected || mStopping) {
+            return;
+        }
+        long udpHandle = mNativeUdpHandle;
+        if (udpHandle != 0L) {
+            NativeAudio.udpEngineSend(udpHandle, data, length);
             return;
         }
         InetAddress host = mResolvedHost;
@@ -256,6 +342,11 @@ public class HumlaUDP implements Runnable {
     public void disconnect() {
         mStopping = true;
         mConnected = false;
+        long udpHandle = mNativeUdpHandle;
+        if (udpHandle != 0L) {
+            mNativeUdpHandle = 0L;
+            NativeAudio.udpEngineDisconnect(udpHandle);
+        }
         DatagramSocket socket = mUDPSocket;
         if (socket != null) {
             socket.close();

@@ -108,6 +108,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
     // Networking and protocols
     private volatile HumlaTCP mTCP;
     private volatile HumlaUDP mUDP;
+    private volatile long mPendingRxMixerHandle = 0L;
     private ScheduledFuture<?> mPingTask;
     private ScheduledFuture<?> mProbeTask;
     private volatile boolean mUsingUDP = true;
@@ -234,11 +235,19 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
                             clientNonce.size() == CryptState.AES_BLOCK_SIZE &&
                             serverNonce.size() == CryptState.AES_BLOCK_SIZE) {
                         mCryptState.setKeys(key.toByteArray(), clientNonce.toByteArray(), serverNonce.toByteArray());
+                        HumlaUDP udp = mUDP;
+                        if (udp != null) {
+                            udp.syncCryptStateKeys();
+                        }
                     }
                 } else if (msg.hasServerNonce()) {
                     ByteString serverNonce = msg.getServerNonce();
                     if (serverNonce.size() == CryptState.AES_BLOCK_SIZE) {
                         mCryptState.setDecryptIV(serverNonce.toByteArray());
+                        HumlaUDP udp = mUDP;
+                        if (udp != null) {
+                            udp.syncCryptStateKeys();
+                        }
                     }
                 } else {
                     Mumble.CryptSetup.Builder csb = Mumble.CryptSetup.newBuilder();
@@ -877,6 +886,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
         // Attempt to start UDP thread once connected.
         if (!shouldForceTCP() && mHost != null && mPort > 0) {
             HumlaUDP udp = new HumlaUDP(mCryptState, this, mMainHandler);
+            udp.setNativeRxMixerHandle(mPendingRxMixerHandle);
             mUDP = udp;
             udp.connect(mHost, mPort);
         }
@@ -1142,6 +1152,14 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
 
     public HumlaException getError() {
         return mError;
+    }
+
+    public void setNativeRxMixerHandle(long rxHandle) {
+        mPendingRxMixerHandle = rxHandle;
+        HumlaUDP udp = mUDP;
+        if (udp != null) {
+            udp.setNativeRxMixerHandle(rxHandle);
+        }
     }
 
     public interface HumlaConnectionListener {

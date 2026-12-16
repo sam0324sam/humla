@@ -346,6 +346,96 @@ public final class NativeAudio {
         }
     }
 
+    public static long rxMixerCreate(int requestedSamples) throws NativeAudioException {
+        ensureLoaded();
+        return nativeRxMixerCreate(requestedSamples);
+    }
+
+    public static void rxMixerPushPacket(long handle, int session, int flags, int seq,
+                                         byte[] payload, int offset, int len) {
+        if (isAvailable() && handle != 0L && payload != null && len > 0) {
+            nativeRxMixerPushPacket(handle, session, flags, seq, payload, offset, len);
+        }
+    }
+
+    public static int rxMixerMixFrame(long handle, short[] outPcm, int requestedSamples,
+                                      int[] outTalkEvents, long[] outStats) {
+        if (!isAvailable() || handle == 0L || outPcm == null) {
+            return -1;
+        }
+        return nativeRxMixerMixFrame(handle, outPcm, requestedSamples, outTalkEvents, outStats);
+    }
+
+    public static boolean rxMixerWaitForAudio(long handle, long timeoutMs) {
+        return isAvailable() && handle != 0L && nativeRxMixerWaitForAudio(handle, timeoutMs);
+    }
+
+    public static void rxMixerNotifyAudio(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeRxMixerNotifyAudio(handle);
+        }
+    }
+
+    public static void rxMixerClear(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeRxMixerClear(handle);
+        }
+    }
+
+    public static void rxMixerDestroy(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeRxMixerDestroy(handle);
+        }
+    }
+
+    public static long udpEngineConnect(String host, int port, long rxMixerHandle) {
+        if (!isAvailable() || host == null) {
+            return 0L;
+        }
+        return nativeUdpEngineConnect(host, port, rxMixerHandle);
+    }
+
+    public static boolean udpEngineSetCryptKeys(long handle, byte[] key, byte[] encIv, byte[] decIv) {
+        return isAvailable() && handle != 0L && key != null && encIv != null && decIv != null
+                && nativeUdpEngineSetCryptKeys(handle, key, encIv, decIv);
+    }
+
+    public static void udpEngineSetRxMixer(long handle, long rxMixerHandle) {
+        if (isAvailable() && handle != 0L) {
+            nativeUdpEngineSetRxMixer(handle, rxMixerHandle);
+        }
+    }
+
+    public static void udpEngineSetMutedSessions(long handle, int[] sessions, int count) {
+        if (isAvailable() && handle != 0L) {
+            nativeUdpEngineSetMutedSessions(handle, sessions, count);
+        }
+    }
+
+    public static boolean udpEngineSend(long handle, byte[] plainData, int len) {
+        return isAvailable() && handle != 0L && plainData != null && len > 0
+                && nativeUdpEngineSend(handle, plainData, len);
+    }
+
+    public static int udpEnginePollEvent(long handle, byte[] outPingBytes, long timeoutMs) {
+        if (!isAvailable() || handle == 0L) {
+            return -3;
+        }
+        return nativeUdpEnginePollEvent(handle, outPingBytes, timeoutMs);
+    }
+
+    public static void udpEngineGetStats(long handle, long[] outStats) {
+        if (isAvailable() && handle != 0L && outStats != null && outStats.length >= 5) {
+            nativeUdpEngineGetStats(handle, outStats);
+        }
+    }
+
+    public static void udpEngineDisconnect(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeUdpEngineDisconnect(handle);
+        }
+    }
+
     private static byte[] extractDirectBytes(ByteBuffer input, int inputSize, byte[] scratch) {
         byte[] buf = scratch.length >= inputSize ? scratch : new byte[inputSize];
         int savedPos = input.position();
@@ -601,4 +691,23 @@ public final class NativeAudio {
     private static native boolean nativeParseUdpVoiceHeader(byte[] data, int len, long[] outMeta);
     private static native void nativeMixFloatToShort(float[][] sources, int sourceCount,
                                                      short[] outPcm, int offset, int len);
+
+    private static native long nativeRxMixerCreate(int requestedSamples);
+    private static native void nativeRxMixerPushPacket(long handle, int session, int flags, int seq,
+                                                       byte[] payload, int offset, int len);
+    private static native int nativeRxMixerMixFrame(long handle, short[] outPcm, int requestedSamples,
+                                                    int[] outTalkEvents, long[] outStats);
+    private static native boolean nativeRxMixerWaitForAudio(long handle, long timeoutMs);
+    private static native void nativeRxMixerNotifyAudio(long handle);
+    private static native void nativeRxMixerClear(long handle);
+    private static native void nativeRxMixerDestroy(long handle);
+
+    private static native long nativeUdpEngineConnect(String host, int port, long rxMixerHandle);
+    private static native boolean nativeUdpEngineSetCryptKeys(long handle, byte[] key, byte[] encIv, byte[] decIv);
+    private static native void nativeUdpEngineSetRxMixer(long handle, long rxMixerHandle);
+    private static native void nativeUdpEngineSetMutedSessions(long handle, int[] sessions, int count);
+    private static native boolean nativeUdpEngineSend(long handle, byte[] plainData, int len);
+    private static native int nativeUdpEnginePollEvent(long handle, byte[] outPingBytes, long timeoutMs);
+    private static native void nativeUdpEngineGetStats(long handle, long[] outStats);
+    private static native void nativeUdpEngineDisconnect(long handle);
 }
