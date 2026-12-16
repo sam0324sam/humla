@@ -104,6 +104,10 @@ public class HumlaUDP implements Runnable {
         return mConnected && !mStopping;
     }
 
+    public long getNativeUdpHandle() {
+        return mNativeUdpHandle;
+    }
+
     private void reportConnectionError(final Exception e) {
         if (mStopping) {
             return;

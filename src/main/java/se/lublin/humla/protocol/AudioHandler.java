@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import se.lublin.humla.R;
 import se.lublin.humla.audio.AudioInput;
 import se.lublin.humla.audio.AudioOutput;
+import se.lublin.humla.audio.NativeAudio;
 import se.lublin.humla.audio.encoder.IEncoder;
 import se.lublin.humla.audio.encoder.OpusEncoder;
 import se.lublin.humla.audio.encoder.PreprocessingEncoder;
@@ -106,6 +107,9 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
     // or RecordThread ring-buffer overflow) before suspending hardware mic capture.
     private static final long MIC_SUSPEND_DELAY_MS = 400L;
     private long mIdleSinceMs = 0L;
+    private volatile long mNativeAaudioInputHandle = 0L;
+    private volatile boolean mAaudioTxRunning = false;
+    private Thread mAaudioTxThread;
 
     public AudioHandler(Context context, HumlaLogger logger, int audioStream, int audioSource,
                         int sampleRate, int targetBitrate, int targetFramesPerPacket,
@@ -175,12 +179,127 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
         mSelfMuted = self.isSelfMuted();
         mSuppressed = self.isSuppressed();
         updateEffectiveMuted();
-        startRecording();
+        if (!tryStartNativeAaudioInput(codec)) {
+            startRecording();
+        }
         // Ensure that if a bluetooth SCO connection is active, we use the VOICE_CALL stream.
         // This is required by Android for compatibility with SCO.
         mOutput.startPlaying(mBluetoothOn ? AudioManager.STREAM_VOICE_CALL : mAudioStream);
 
         mInitialized = true;
+    }
+
+    private boolean tryStartNativeAaudioInput(HumlaUDPMessageType codec) {
+        if (mBluetoothOn
+                || "system".equals(mEchoCancellationMethod)
+                || codec != HumlaUDPMessageType.UDPVoiceOpus
+                || !(mInputMode instanceof ToggleInputMode)
+                || mInput.getSampleRate() != SAMPLE_RATE
+                || !NativeAudio.isAvailable()) {
+            return false;
+        }
+        long handle = NativeAudio.aaudioInputCreate(
+                SAMPLE_RATE,
+                mFramesPerPacket,
+                mBitrate,
+                mPreprocessorEnabled,
+                mEncodeListener.getActiveNativeUdpHandle());
+        if (handle == 0L) {
+            return false;
+        }
+        mNativeAaudioInputHandle = handle;
+        synchronized (mEncoderLock) {
+            if (mEncoder != null) {
+                mEncoder.destroy();
+                mEncoder = null;
+            }
+        }
+        synchronized (mInput) {
+            mInput.shutdown();
+        }
+        mAaudioTxRunning = true;
+        mAaudioTxThread = new Thread(this::runAaudioTxControlLoop, "HumlaAaudioTxCtrl");
+        mAaudioTxThread.start();
+        Log.i(TAG, "Enabled low-latency Rust AAudio input (handle=" + handle + ")");
+        return true;
+    }
+
+    private void runAaudioTxControlLoop() {
+        ToggleInputMode toggle = (ToggleInputMode) mInputMode;
+        byte[] fallbackBuf = new byte[1024];
+        while (mAaudioTxRunning) {
+            toggle.waitForInput();
+            if (!mAaudioTxRunning) {
+                break;
+            }
+            long handle = mNativeAaudioInputHandle;
+            if (handle == 0L) {
+                break;
+            }
+            if (mMuted) {
+                try {
+                    Thread.sleep(40);
+                } catch (InterruptedException e) {
+                    break;
+                }
+                continue;
+            }
+            long udpHandle = mEncodeListener.getActiveNativeUdpHandle();
+            NativeAudio.aaudioInputSetConfig(
+                    handle, true, mMuted, mTargetId, mAmplitudeBoost, udpHandle);
+            if (!NativeAudio.aaudioInputStart(handle)) {
+                Log.w(TAG, "AAudio input start failed");
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException e) {
+                    break;
+                }
+                continue;
+            }
+            mTalking = true;
+            mEncodeListener.onTalkingStateChanged(true);
+            if (mHalfDuplex && mAudioManager != null) {
+                mAudioManager.setStreamMute(getAudioStream(), true);
+                mHalfDuplexStreamMuted = true;
+            }
+            while (mAaudioTxRunning && toggle.isTalkingOn() && !mMuted) {
+                long curUdp = mEncodeListener.getActiveNativeUdpHandle();
+                NativeAudio.aaudioInputSetConfig(
+                        handle, true, mMuted, mTargetId, mAmplitudeBoost, curUdp);
+                if (curUdp == 0L) {
+                    int pktLen;
+                    while ((pktLen = NativeAudio.aaudioInputPollFallbackPacket(handle, fallbackBuf)) > 0) {
+                        mEncodeListener.onAudioEncoded(fallbackBuf, pktLen);
+                    }
+                }
+                long stat = NativeAudio.aaudioInputGetStats(handle);
+                if (stat >= 0L) {
+                    mOpusEncodeAvgUs.lazySet(stat);
+                }
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException e) {
+                    break;
+                }
+            }
+            mTalking = false;
+            mEncodeListener.onTalkingStateChanged(false);
+            if (mHalfDuplex && mAudioManager != null && mHalfDuplexStreamMuted) {
+                mAudioManager.setStreamMute(getAudioStream(), false);
+                mHalfDuplexStreamMuted = false;
+            }
+            if (mAaudioTxRunning) {
+                try {
+                    Thread.sleep(MIC_SUSPEND_DELAY_MS);
+                } catch (InterruptedException ignored) {
+                }
+            }
+            NativeAudio.aaudioInputStop(handle);
+            int pktLen;
+            while ((pktLen = NativeAudio.aaudioInputPollFallbackPacket(handle, fallbackBuf)) > 0) {
+                mEncodeListener.onAudioEncoded(fallbackBuf, pktLen);
+            }
+        }
     }
 
     private void startRecording() throws AudioException {
@@ -378,6 +497,20 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
      * Shuts down the audio handler, halting input and output and restoring system audio mode.
      */
     public synchronized void shutdown() {
+        mAaudioTxRunning = false;
+        if (mAaudioTxThread != null) {
+            mAaudioTxThread.interrupt();
+            try {
+                mAaudioTxThread.join(1500L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            mAaudioTxThread = null;
+        }
+        if (mNativeAaudioInputHandle != 0L) {
+            NativeAudio.aaudioInputDestroy(mNativeAaudioInputHandle);
+            mNativeAaudioInputHandle = 0L;
+        }
         synchronized (mInput) {
             mInput.shutdown();
         }
@@ -611,6 +744,9 @@ public class AudioHandler extends HumlaNetworkListener implements AudioInput.Aud
     public interface AudioEncodeListener {
         void onAudioEncoded(byte[] data, int length);
         void onTalkingStateChanged(boolean talking);
+        default long getActiveNativeUdpHandle() {
+            return 0L;
+        }
     }
 
     /**

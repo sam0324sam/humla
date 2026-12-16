@@ -187,6 +187,13 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
         if (mHandler != null) {
             mHandler.removeCallbacks(mReleaseVoiceWifiBoostRunnable);
         }
+        if (mWakeLock != null && !mWakeLock.isHeld()) {
+            try {
+                mWakeLock.acquire();
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to acquire WakeLock for voice", e);
+            }
+        }
         if (mVoiceWifiLock != null && !mVoiceWifiLock.isHeld()) {
             try {
                 mVoiceWifiLock.acquire();
@@ -197,7 +204,8 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
     }
 
     private void scheduleVoiceWifiBoostRelease() {
-        if (mHandler != null && mVoiceWifiLock != null && mVoiceWifiLock.isHeld()) {
+        if (mHandler != null && ((mVoiceWifiLock != null && mVoiceWifiLock.isHeld())
+                || (mWakeLock != null && mWakeLock.isHeld()))) {
             mHandler.removeCallbacks(mReleaseVoiceWifiBoostRunnable);
             mHandler.postDelayed(mReleaseVoiceWifiBoostRunnable, VOICE_WIFI_BOOST_HOLD_MS);
         }
@@ -212,6 +220,13 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
                 mVoiceWifiLock.release();
             } catch (Exception e) {
                 Log.w(TAG, "Failed to release VoiceWifiLock", e);
+            }
+        }
+        if (mWakeLock != null && mWakeLock.isHeld()) {
+            try {
+                mWakeLock.release();
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to release WakeLock", e);
             }
         }
     }
@@ -280,6 +295,12 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
 
     private final AudioHandler.AudioEncodeListener mAudioInputListener =
             new AudioHandler.AudioEncodeListener() {
+                @Override
+                public long getActiveNativeUdpHandle() {
+                    final HumlaConnection conn = mConnection;
+                    return (conn != null && conn.isSynchronized()) ? conn.getActiveNativeUdpHandle() : 0L;
+                }
+
                 @Override
                 public void onAudioEncoded(byte[] data, int length) {
                     final HumlaConnection conn = mConnection;
@@ -636,7 +657,8 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
 
         Log.v(TAG, "Connected");
         if (mWakeLock != null && !mWakeLock.isHeld()) {
-            mWakeLock.acquire();
+            // Brief 10s wake window for initial channel join; active voice bursts manage WakeLock on-demand.
+            mWakeLock.acquire(10_000L);
         }
         if (mWifiLock != null && !mWifiLock.isHeld()) {
             try {

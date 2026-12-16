@@ -467,6 +467,51 @@ public final class NativeAudio {
         }
     }
 
+    public static long aaudioInputCreate(int sampleRate, int framesPerPacket, int bitrate,
+                                         boolean enableRnnoise, long udpHandle) {
+        if (!isAvailable()) {
+            return 0L;
+        }
+        return nativeAaudioInputCreate(sampleRate, framesPerPacket, bitrate, enableRnnoise, udpHandle);
+    }
+
+    public static void aaudioInputSetConfig(long handle, boolean transmitting, boolean muted,
+                                            int targetId, float amplitudeBoost, long udpHandle) {
+        if (isAvailable() && handle != 0L) {
+            nativeAaudioInputSetConfig(handle, transmitting, muted, targetId, amplitudeBoost, udpHandle);
+        }
+    }
+
+    public static boolean aaudioInputStart(long handle) {
+        return isAvailable() && handle != 0L && nativeAaudioInputStart(handle);
+    }
+
+    public static void aaudioInputStop(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeAaudioInputStop(handle);
+        }
+    }
+
+    public static int aaudioInputPollFallbackPacket(long handle, byte[] outPacket) {
+        if (!isAvailable() || handle == 0L || outPacket == null) {
+            return 0;
+        }
+        return nativeAaudioInputPollFallbackPacket(handle, outPacket);
+    }
+
+    public static long aaudioInputGetStats(long handle) {
+        if (!isAvailable() || handle == 0L) {
+            return -1L;
+        }
+        return nativeAaudioInputGetStats(handle);
+    }
+
+    public static void aaudioInputDestroy(long handle) {
+        if (isAvailable() && handle != 0L) {
+            nativeAaudioInputDestroy(handle);
+        }
+    }
+
     private static byte[] extractDirectBytes(ByteBuffer input, int inputSize, byte[] scratch) {
         byte[] buf = scratch.length >= inputSize ? scratch : new byte[inputSize];
         int savedPos = input.position();
@@ -748,4 +793,16 @@ public final class NativeAudio {
     private static native int nativeAaudioOutputPollEvents(long handle, long timeoutMs,
                                                           int[] outTalkEvents, long[] outStats);
     private static native void nativeAaudioOutputDestroy(long handle);
+
+    private static native long nativeAaudioInputCreate(int sampleRate, int framesPerPacket,
+                                                      int bitrate, boolean enableRnnoise,
+                                                      long udpHandle);
+    private static native void nativeAaudioInputSetConfig(long handle, boolean transmitting,
+                                                          boolean muted, int targetId,
+                                                          float amplitudeBoost, long udpHandle);
+    private static native boolean nativeAaudioInputStart(long handle);
+    private static native void nativeAaudioInputStop(long handle);
+    private static native int nativeAaudioInputPollFallbackPacket(long handle, byte[] outPacket);
+    private static native long nativeAaudioInputGetStats(long handle);
+    private static native void nativeAaudioInputDestroy(long handle);
 }

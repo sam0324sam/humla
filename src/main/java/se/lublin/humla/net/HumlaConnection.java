@@ -1162,6 +1162,14 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
         }
     }
 
+    public long getActiveNativeUdpHandle() {
+        HumlaUDP udp = mUDP;
+        if (mUsingUDP && udp != null && udp.isRunning()) {
+            return udp.getNativeUdpHandle();
+        }
+        return 0L;
+    }
+
     public interface HumlaConnectionListener {
         void onConnectionEstablished();
         void onConnectionSynchronized();
