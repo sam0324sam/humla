@@ -379,6 +379,18 @@ public final class NativeAudio {
     public static final int RX_LOCAL_TONE_START = 1;
     public static final int RX_LOCAL_TONE_END = 2;
 
+    public static final int LED_OFF = 0;
+    public static final int LED_IDLE_CONNECTED = 1;
+    public static final int LED_DISCONNECTED = 2;
+    public static final int LED_TX_TALKING = 3;
+    public static final int LED_RX_RECEIVING = 4;
+    public static final int LED_LOW_BATTERY_IDLE = 5;
+    public static final int LED_BUSY_ERROR = 6;
+
+    public static boolean setHardwareLedState(int state, boolean force) {
+        return isAvailable() && nativeLedSetState(state, force);
+    }
+
     public static void rxMixerSetTonesEnabled(long handle, boolean enabled) {
         if (isAvailable() && handle != 0L) {
             nativeRxMixerSetTonesEnabled(handle, enabled);
@@ -790,6 +802,7 @@ public final class NativeAudio {
     private static native void nativeRxMixerNotifyAudio(long handle);
     private static native void nativeRxMixerSetTonesEnabled(long handle, boolean enabled);
     private static native boolean nativeRxMixerPlayLocalTone(long handle, int toneType);
+    private static native boolean nativeLedSetState(int state, boolean force);
     private static native void nativeRxMixerClear(long handle);
     private static native void nativeRxMixerDestroy(long handle);
 
