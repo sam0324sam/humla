@@ -62,12 +62,19 @@ import se.lublin.humla.util.HumlaException;
 
 public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP.UDPConnectionListener {
     private static final String TAG = HumlaConnection.class.getName();
-    // Paired with NAS Murmur timeout=75s:
+    // Paired with NAS RustPTT-Server timeout=300s (stock Murmur at timeout=75s still works for the 45s/25s modes,
+    // but cellular TCP standby needs timeout >= 250s):
     // - Wi-Fi (45s): clears Qualcomm's 15s Wi-Fi active-tail timer (~66% radio sleep vs ~4% at 16s)
     // - Cellular (25s): preserves carrier 4G UDP NAT mappings (~30s) while allowing RRC_IDLE sleep
     public static final int PING_INTERVAL_WIFI_SECONDS = 45;
     public static final int PING_INTERVAL_CELLULAR_SECONDS = 25;
+    // Cellular TCP standby (RustPTT-Server timeout=300s): UDP is not kept alive, so only the carrier's
+    // TCP CGNAT mapping (typically several minutes) has to survive. 120s cuts LTE RRC wakeups ~5x vs 25s
+    // while 2 missed pings (240s) still stay under the server's 300s inactivity timeout.
+    public static final int PING_INTERVAL_CELLULAR_TCP_STANDBY_SECONDS = 120;
     public static final int PING_INTERVAL_SECONDS = PING_INTERVAL_CELLULAR_SECONDS;
+    static final int MIN_PING_INTERVAL_SECONDS = 10;
+    static final int MAX_PING_INTERVAL_SECONDS = 180;
     private static final int MAX_MISSED_TCP_PINGS = 2;
     private static final int MAX_MISSED_UDP_PINGS = 2;
     private static final int UDP_RECOVERY_PING_THRESHOLD = 3;
@@ -113,6 +120,8 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
     private ScheduledFuture<?> mProbeTask;
     private volatile boolean mUsingUDP = true;
     private volatile boolean mForceTCP;
+    // Power-save standby: tunnel voice over the already-open TCP link so no UDP NAT hole needs keepalive.
+    private volatile boolean mTcpStandby;
     private volatile boolean mUseTor;
     private volatile boolean mConnected;
     private volatile boolean mSynchronized;
@@ -170,7 +179,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
                 enableForceTCP();
             }
 
-            // Start TCP/UDP ping thread using current transport-aware interval (Wi-Fi 45s / Cellular 25s)
+            // Start TCP/UDP ping thread using current transport-aware interval (Wi-Fi 45s / Cellular 25s or 120s TCP standby)
             synchronized (HumlaConnection.this) {
                 try {
                     int interval = mPingIntervalSeconds;
@@ -598,11 +607,38 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
     }
 
     /**
-     * Dynamically updates the keepalive ping interval (e.g. 45s on Wi-Fi, 25s on Cellular).
+     * Enables/disables cellular TCP standby. Enabling it on a live connection asks the server to tunnel
+     * voice over TCP right away; disabling it lets UDP recover through the normal ping-based recovery
+     * (only if a UDP socket was started for this connection, otherwise TCP stays until reconnect).
+     */
+    public void setTcpStandby(boolean tcpStandby) {
+        if (mTcpStandby == tcpStandby) {
+            return;
+        }
+        mTcpStandby = tcpStandby;
+        Log.i(TAG, "Cellular TCP standby " + (tcpStandby ? "enabled" : "disabled"));
+        if (tcpStandby && mConnected && mSynchronized) {
+            mUsingUDP = false;
+            mAwaitingUdpPong = false;
+            mConsecutiveGoodUdpPings.set(0);
+            enableForceTCP();
+        }
+    }
+
+    public boolean isTcpStandby() {
+        return mTcpStandby;
+    }
+
+    static int clampPingIntervalSeconds(int seconds) {
+        return Math.max(MIN_PING_INTERVAL_SECONDS, Math.min(MAX_PING_INTERVAL_SECONDS, seconds));
+    }
+
+    /**
+     * Dynamically updates the keepalive ping interval (45s Wi-Fi, 25s cellular UDP, 120s cellular TCP standby).
      * Safely reschedules the active ping timer and updates TCP SO_TIMEOUT if already connected.
      */
     public synchronized void setPingIntervalSeconds(int seconds) {
-        int clamped = Math.max(10, Math.min(60, seconds));
+        int clamped = clampPingIntervalSeconds(seconds);
         if (mPingIntervalSeconds == clamped) {
             return;
         }
@@ -717,7 +753,7 @@ public class HumlaConnection implements HumlaTCP.TCPConnectionListener, HumlaUDP
     }
 
     public boolean shouldForceTCP() {
-        return mForceTCP || mUseTor;
+        return mForceTCP || mTcpStandby || mUseTor;
     }
 
     public void detachListener() {

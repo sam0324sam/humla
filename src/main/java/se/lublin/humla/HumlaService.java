@@ -99,6 +99,8 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
     public static final String EXTRAS_INPUT_QUALITY = "input_quality";
     public static final String EXTRAS_USE_OPUS = "use_opus";
     public static final String EXTRAS_FORCE_TCP = "force_tcp";
+    /** Boolean: on cellular, tunnel voice over TCP and ping every 120s (server timeout must be >= 250s). */
+    public static final String EXTRAS_CELLULAR_TCP_STANDBY = "cellular_tcp_standby";
     public static final String EXTRAS_USE_TOR = "use_tor";
     public static final String EXTRAS_CLIENT_NAME = "client_name";
     public static final String EXTRAS_ACCESS_TOKENS = "access_tokens";
@@ -128,6 +130,7 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
     private boolean mUseOpus;
     private boolean mForceTcpPref;
     private boolean mForceTcp;
+    private boolean mCellularTcpStandbyPref;
     private boolean mUseTor;
     private boolean mHalfDuplexPref;
     private String mClientName;
@@ -249,29 +252,48 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
         }
     };
 
-    private int resolveOptimalPingIntervalSeconds() {
+    private boolean isActiveNetworkWifiOnly() {
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
             if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 Network active = cm.getActiveNetwork();
                 if (active != null) {
                     NetworkCapabilities caps = cm.getNetworkCapabilities(active);
-                    if (caps != null
+                    return caps != null
                             && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                            && !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                        return HumlaConnection.PING_INTERVAL_WIFI_SECONDS;
-                    }
+                            && !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
                 }
             }
         } catch (Exception ignored) {
         }
-        return HumlaConnection.PING_INTERVAL_CELLULAR_SECONDS;
+        return false;
+    }
+
+    /** Cellular TCP standby applies whenever the preference is on and we are not on Wi-Fi. */
+    private boolean shouldUseCellularTcpStandby(boolean wifiOnly) {
+        return mCellularTcpStandbyPref && !wifiOnly;
+    }
+
+    private int resolveOptimalPingIntervalSeconds(boolean wifiOnly) {
+        if (wifiOnly) {
+            return HumlaConnection.PING_INTERVAL_WIFI_SECONDS;
+        }
+        return shouldUseCellularTcpStandby(false)
+                ? HumlaConnection.PING_INTERVAL_CELLULAR_TCP_STANDBY_SECONDS
+                : HumlaConnection.PING_INTERVAL_CELLULAR_SECONDS;
+    }
+
+    private void applyTransportKeepalivePolicy(HumlaConnection conn) {
+        boolean wifiOnly = isActiveNetworkWifiOnly();
+        // Standby first so the longer interval never runs while UDP still needs its 25s NAT keepalive.
+        conn.setTcpStandby(shouldUseCellularTcpStandby(wifiOnly));
+        conn.setPingIntervalSeconds(resolveOptimalPingIntervalSeconds(wifiOnly));
     }
 
     private void updateActiveConnectionPingInterval() {
         HumlaConnection conn = mConnection;
         if (conn != null) {
-            conn.setPingIntervalSeconds(resolveOptimalPingIntervalSeconds());
+            applyTransportKeepalivePolicy(conn);
         }
     }
 
@@ -579,7 +601,7 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
             mWhisperTargetList.clear();
 
             mConnection = new HumlaConnection(this);
-            mConnection.setPingIntervalSeconds(resolveOptimalPingIntervalSeconds());
+            applyTransportKeepalivePolicy(mConnection);
             mConnection.setForceTCP(mForceTcp);
             mConnection.setUseTor(mUseTor);
             mConnection.setKeys(mCertificate, mCertificatePassword);
@@ -897,6 +919,14 @@ public class HumlaService extends Service implements IHumlaService, IHumlaSessio
             mForceTcpPref = extras.getBoolean(EXTRAS_FORCE_TCP);
             mForceTcp = mForceTcpPref || mUseTor;
             reconnectNeeded = true;
+        }
+        if (extras.containsKey(EXTRAS_CELLULAR_TCP_STANDBY)) {
+            boolean standby = extras.getBoolean(EXTRAS_CELLULAR_TCP_STANDBY);
+            if (standby != mCellularTcpStandbyPref) {
+                mCellularTcpStandbyPref = standby;
+                // Applied live (no reconnect): switches transport and ping interval in place.
+                updateActiveConnectionPingInterval();
+            }
         }
         if (extras.containsKey(EXTRAS_CLIENT_NAME)) {
             mClientName = extras.getString(EXTRAS_CLIENT_NAME);
